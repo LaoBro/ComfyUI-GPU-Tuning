@@ -52,6 +52,10 @@ def linear(x, weight, bias=None):
     if not isinstance(weight, torch.Tensor) or weight.dtype != torch.float16 \
             or weight.dim() != 2 or not weight.is_contiguous():
         return None
+    # QuantizedTensor reports orig_dtype (fp16) but data_ptr is the int8/fp8
+    # payload; reading it as fp16 would silently corrupt the output.
+    if getattr(weight, "_layout_cls", None) is not None:
+        return None
     # bypassing CastBiasWeightContext is only safe when the weight already sits on
     # the input's device; an offloaded (CPU) weight must go through the cast path
     if weight.device != x.device:

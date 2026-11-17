@@ -925,6 +925,9 @@ def te_plain_gemv(module, x, compute_dtype=None, want_requant=False, weight_only
     weight = module.weight
     if weight.dim() != 2 or weight.dtype not in (torch.float16, torch.bfloat16):
         return None
+    if weight.device != x.device:
+        # Async-offload stages weights on CPU; the cast path below moves them.
+        return None
     if module.bias is not None or module.weight_function or module.bias_function:
         return None
     out = torch.mv(weight.to(x.dtype), rows[0])
@@ -940,10 +943,22 @@ def _raw_int8_linear(module):
     return getattr(fn, "_gfx906_previous", fn)
 
 
-def _routed_int8_linear(previous):
+def _routed_int8_linear(previous, device_fallback=None):
     def int8_linear(x, weight, weight_scale, bias=None, out_dtype=torch.bfloat16, convrot=False,
                     convrot_groupsize=256, input_act=None, input_act_weight=None,
                     input_act_eps=0.0, residual=None, residual_scale=None):
+        # eager's constraints admit CPU tensors, so a cast-bypassing caller can
+        # hand us a staged weight; launching triton/HIP on a host pointer faults
+        # the process. Delegate to eager's own int8 (clean device error, or CPU
+        # int8 mm) instead of touching any kernel.
+        if not x.is_cuda or weight.device != x.device or any(
+            t is not None and isinstance(t, torch.Tensor) and t.device != x.device
+            for t in (bias, weight_scale, residual, residual_scale, input_act_weight)
+        ):
+            if device_fallback is None:
+                raise RuntimeError("int8_linear: weight/scale/bias device differs from input; cast first")
+            return device_fallback(x, weight, weight_scale, bias, out_dtype, convrot, convrot_groupsize,
+                                   input_act, input_act_weight, input_act_eps, residual, residual_scale)
         rows = x.reshape(-1, x.shape[-1]).shape[0]
         if rows <= INT8_GEMV_MAX_M and _state.get("gemv_model"):
             out = select_int8_gemv(x, weight, weight_scale, bias, out_dtype, input_act, residual,
@@ -966,6 +981,7 @@ def _routed_int8_linear(previous):
 
     int8_linear._gfx906_tile_switch = True
     int8_linear._gfx906_previous = previous
+    int8_linear._gfx906_device_fallback = device_fallback
     return int8_linear
 
 
@@ -997,6 +1013,8 @@ def patch_int8_tile_switch():
     previous = _raw_int8_linear(triton_backend) or _raw_int8_linear(eager_backend)
     if previous is None:
         return False
+    device_fallback = getattr(eager_backend, "int8_linear", None) if eager_backend else None
+    device_fallback = getattr(device_fallback, "_gfx906_device_fallback", device_fallback)
 
     _state["gemv_module"] = load_int8_gemv()
     _state["gemv_model"] = feature_on("gemv")
@@ -1006,7 +1024,7 @@ def patch_int8_tile_switch():
     for target in targets:
         current = getattr(target, "int8_linear", None)
         if current is not None and not getattr(current, "_gfx906_tile_switch", False):
-            target.int8_linear = _routed_int8_linear(previous)
+            target.int8_linear = _routed_int8_linear(previous, device_fallback)
     return True
 
 
