@@ -797,7 +797,7 @@ def select_int8_gemv(x, weight, weight_scale, bias, out_dtype, input_act, residu
     return gemv.linear(x, weight, weight_scale, bias, out_dtype, groupsize)
 
 
-def te_int8_gemv(module, x):
+def te_int8_gemv(module, x, weight=None, bias=None):
     """Decode path for the text encoder that skips the QuantizedTensor dispatch.
 
     F.linear on a quantized weight costs 159 us per call: 78 us of subclass
@@ -810,23 +810,29 @@ def te_int8_gemv(module, x):
         return None
     from comfy_kitchen.tensor import TensorWiseINT8Layout
 
-    weight = module.weight
+    if weight is None:
+        weight = module.weight
+    if bias is None:
+        bias = module.bias
     rows = x.reshape(-1, x.shape[-1])
     qdata, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
     params = weight._params
     groupsize = getattr(params, "convrot_groupsize", 256) if getattr(params, "convrot", False) else 0
-    out = select_int8_gemv(rows, qdata, scale, module.bias, x.dtype, None, None, groupsize)
+    out = select_int8_gemv(rows, qdata, scale, bias, x.dtype, None, None, groupsize)
     if out is None:
         return None
     _state["te_gemv_calls"] = _state.get("te_gemv_calls", 0) + 1
     return out.view(*x.shape[:-1], out.shape[-1])
 
 
-def _te_w4a8_ready(module, x):
+def _te_w4a8_ready(module, x, weight=None, bias=None):
     """True when the packed 4-bit weight can be fed to the w4a8 GEMV."""
     from comfy_kitchen.tensor import QuantizedTensor
 
-    weight = module.weight
+    if weight is None:
+        weight = module.weight
+    if bias is None:
+        bias = module.bias
     return (
         _state["te_int8"]
         and _state["w4a8"] is not None
@@ -835,13 +841,13 @@ def _te_w4a8_ready(module, x):
         and weight._layout_cls == "AsymW4A8Int8Layout"
         and not getattr(weight._params, "transposed", False)
         and weight.device == x.device
-        and (module.bias is None or module.bias.device == x.device)
+        and (bias is None or bias.device == x.device)
         and not module.weight_function
         and not module.bias_function
     )
 
 
-def te_w4a8_gemv(module, x):
+def te_w4a8_gemv(module, x, weight=None, bias=None):
     """Decode path for grouped 4-bit text-encoder weights.
 
     Uniform weights go straight to the register-level nibble unpack. A Lloyd-Max
@@ -855,7 +861,10 @@ def te_w4a8_gemv(module, x):
         return None
     from comfy_kitchen.tensor.w4a8_int8 import AsymW4A8Int8Layout
 
-    weight = module.weight
+    if weight is None:
+        weight = module.weight
+    if bias is None:
+        bias = module.bias
     params = weight._params
     rows = x.reshape(-1, x.shape[-1])
     qdata, s_rel, s_channel, correction, codebook = AsymW4A8Int8Layout.get_plain_tensors(weight)
@@ -867,12 +876,12 @@ def te_w4a8_gemv(module, x):
         w8 = gemv.decode_int8(qdata, s_rel, params.group_size, codebook)
         if w8 is None:
             return None
-        out = select_int8_gemv(rows, w8, s_channel, module.bias, x.dtype, None, None,
+        out = select_int8_gemv(rows, w8, s_channel, bias, x.dtype, None, None,
                                params.convrot_groupsize)
         if out is None:
             from comfy_kitchen.backends.triton import quantization
 
-            out = quantization.int8_linear(rows, w8, s_channel, module.bias, out_dtype=x.dtype,
+            out = quantization.int8_linear(rows, w8, s_channel, bias, out_dtype=x.dtype,
                                            convrot=True, convrot_groupsize=params.convrot_groupsize)
     else:
         levels = inv_level = None
@@ -882,7 +891,7 @@ def te_w4a8_gemv(module, x):
                 cached = gemv.codebook_words(codebook)
                 module._gfx906_levels = cached
             levels, inv_level = cached
-        out = gemv.linear(rows, qdata, s_rel, s_channel, module.bias, x.dtype,
+        out = gemv.linear(rows, qdata, s_rel, s_channel, bias, x.dtype,
                           params.group_size, params.convrot_groupsize,
                           levels=levels, inv_level=inv_level or 1.0)
     if out is None:
@@ -905,7 +914,8 @@ def _same_dtype(out, ref):
     return out if out.dtype == ref.dtype else out.to(ref.dtype)
 
 
-def te_plain_gemv(module, x, compute_dtype=None, want_requant=False, weight_only_quant=False):
+def te_plain_gemv(module, x, compute_dtype=None, want_requant=False, weight_only_quant=False,
+                  weight=None, bias=None):
     """Single-row GEMV for unquantized text-encoder weights.
 
     The checkpoints leave the tiny gate projections (Qwen3.5's in_proj_a/b) in
@@ -924,13 +934,16 @@ def te_plain_gemv(module, x, compute_dtype=None, want_requant=False, weight_only
     rows = x.reshape(-1, x.shape[-1])
     if rows.shape[0] != 1:
         return None
-    weight = module.weight
+    if weight is None:
+        weight = module.weight
+    if bias is None:
+        bias = module.bias
     if weight.dim() != 2 or weight.dtype not in (torch.float16, torch.bfloat16):
         return None
     if weight.device != x.device:
         # Async-offload stages weights on CPU; the cast path below moves them.
         return None
-    if module.bias is not None or module.weight_function or module.bias_function:
+    if bias is not None or module.weight_function or module.bias_function:
         return None
     out = torch.mv(weight.to(x.dtype), rows[0])
     _state["te_plain_calls"] = _state.get("te_plain_calls", 0) + 1
@@ -1829,11 +1842,18 @@ def configure(attention=None, convrot=None, profile=None, text_encoder=None,
     return _state
 
 
-def _te_linear_ready(module, x):
-    """True when the int8 weight can be fed to F.linear as-is."""
+def _te_linear_ready(module, x, weight=None, bias=None):
+    """True when the int8 weight can be fed to F.linear as-is.
+
+    weight/bias override the module attributes for the DynamicVRAM seam, where
+    the usable GPU tensors are what the cast context yields, not module.weight.
+    """
     from comfy_kitchen.tensor import QuantizedTensor
 
-    weight = module.weight
+    if weight is None:
+        weight = module.weight
+    if bias is None:
+        bias = module.bias
     return (
         _state["te_int8"]
         and x.is_cuda
@@ -1841,7 +1861,7 @@ def _te_linear_ready(module, x):
         and weight._layout_cls == "TensorWiseINT8Layout"
         and not getattr(weight._params, "transposed", False)
         and weight.device == x.device
-        and (module.bias is None or module.bias.device == x.device)
+        and (bias is None or bias.device == x.device)
         and not module.weight_function
         and not module.bias_function
     )
@@ -1867,13 +1887,16 @@ def _te_dequant_enabled():
     return table is not None and table.default_impl("feature.te_dequant") == "on"
 
 
-def _te_default_ready(module, x):
+def _te_default_ready(module, x, weight=None, bias=None):
     """True when the quantized weight can feed the register-dequantizing decode GEMV."""
     if not _te_dequant_enabled():
         return False
     from comfy_kitchen.tensor import QuantizedTensor
 
-    weight = module.weight
+    if weight is None:
+        weight = module.weight
+    if bias is None:
+        bias = module.bias
     return (
         x.is_cuda
         and 1 <= x.reshape(-1, x.shape[-1]).shape[0] <= 8
@@ -1881,13 +1904,13 @@ def _te_default_ready(module, x):
         and weight._layout_cls in ("TensorWiseINT8Layout", "AsymW4A8Int8Layout")
         and not getattr(weight._params, "transposed", False)
         and weight.device == x.device
-        and (module.bias is None or module.bias.device == x.device)
+        and (bias is None or bias.device == x.device)
         and not module.weight_function
         and not module.bias_function
     )
 
 
-def te_default_gemv(module, x):
+def te_default_gemv(module, x, weight=None, bias=None):
     """Register-dequantizing GEMV for the te=default decode path.
 
     Reads the quantized weight directly and converts in registers with fp32
@@ -1900,7 +1923,10 @@ def te_default_gemv(module, x):
     """
     from comfy_kitchen.tensor.w4a8_int8 import AsymW4A8Int8Layout
 
-    weight = module.weight
+    if weight is None:
+        weight = module.weight
+    if bias is None:
+        bias = module.bias
     rows = x.reshape(-1, x.shape[-1])
     params = weight._params
     if weight._layout_cls == "TensorWiseINT8Layout":
@@ -1914,7 +1940,7 @@ def te_default_gemv(module, x):
             _state["gemv_module"] = mod
         qdata, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
         groupsize = getattr(params, "convrot_groupsize", 256) if getattr(params, "convrot", False) else 0
-        out = mod.linear_dequant(rows, qdata, scale, module.bias, x.dtype, groupsize)
+        out = mod.linear_dequant(rows, qdata, scale, bias, x.dtype, groupsize)
     elif weight._layout_cls == "AsymW4A8Int8Layout":
         mod = _state.get("w4a8_module")
         if mod is None:
@@ -1925,7 +1951,7 @@ def te_default_gemv(module, x):
         qdata, s_rel, s_channel, correction, codebook = AsymW4A8Int8Layout.get_plain_tensors(weight)
         if correction is not None or qdata.shape[1] * 2 != rows.shape[1]:
             return None
-        out = mod.linear_dequant(rows, qdata, s_rel, s_channel, module.bias, x.dtype,
+        out = mod.linear_dequant(rows, qdata, s_rel, s_channel, bias, x.dtype,
                                  params.group_size, params.convrot_groupsize, codebook)
     else:
         return None
@@ -1941,8 +1967,15 @@ def patch_text_encoder():
     fp16 matmul, so a Qwen3VL-8B encode spends 0.53 s of 0.75 s re-expanding
     8.9 GB of weights. F.linear on the quantized weight dispatches to the same
     int8 kernel the DiT uses, so skipping the cast is all that is needed.
+
+    Two seams, like the fp16 GEMM: the legacy one reads the resident
+    module.weight directly; under DynamicVRAM that attribute is a CPU/meta
+    placeholder, so a second seam opens the cast context once and runs the same
+    checks on the yielded GPU weight, reproducing the stock dequantize fallback
+    in-context when nothing is eligible (no double staging).
     """
     import comfy.ops
+    from comfy_kitchen.tensor import QuantizedTensor
 
     if getattr(comfy.ops, "_gfx906_te", False):
         return True
@@ -1984,6 +2017,42 @@ def patch_text_encoder():
             out = te_plain_gemv(self, input, compute_dtype, want_requant, weight_only_quant)
             if out is not None:
                 return out
+            if hasattr(self, "_v") and self.weight is not None and not weight_only_quant:
+                # Request the weight's own dtype, not the activation dtype: with
+                # an fp32 input the stock context would dequantize the QT before
+                # we ever see it. input=None + dtype mirrors the weight-only
+                # branch of the stock loader; bias still casts to input.dtype.
+                with comfy.ops.CastBiasWeightContext(self, input=None, dtype=self.weight.dtype,
+                                                     device=input.device, bias_dtype=input.dtype,
+                                                     offloadable=True, compute_dtype=compute_dtype,
+                                                     want_requant=want_requant) as (weight, bias):
+                    if _te_linear_ready(self, input, weight, bias):
+                        out = te_int8_gemv(self, input, weight, bias)
+                        if out is not None:
+                            return out
+                        return _same_dtype(torch.nn.functional.linear(input, weight, bias), input)
+                    if _te_w4a8_ready(self, input, weight, bias):
+                        out = te_w4a8_gemv(self, input, weight, bias)
+                        if out is not None:
+                            return out
+                        return _same_dtype(torch.nn.functional.linear(input, weight, bias), input)
+                    if _te_default_ready(self, input, weight, bias):
+                        out = te_default_gemv(self, input, weight, bias)
+                        if out is not None:
+                            return _same_dtype(out, input)
+                    out = te_plain_gemv(self, input, compute_dtype, want_requant, weight_only_quant,
+                                        weight, bias)
+                    if out is not None:
+                        return out
+                    # Cast before dequantizing: the context was asked for the
+                    # weight's own dtype, so dequantize() here would run the
+                    # int8*scale math in bf16 and round every weight. Stock
+                    # dequantizes in the activation dtype (to_dequant order).
+                    if weight.dtype != input.dtype:
+                        weight = weight.to(input.dtype)
+                    if self._full_precision_mm and isinstance(weight, QuantizedTensor):
+                        weight = weight.dequantize()
+                    return _same_dtype(self._forward(input, weight, bias), input)
             return _same_dtype(previous(self, input, compute_dtype, want_requant, weight_only_quant), input)
 
         linear.forward_comfy_cast_weights = forward_comfy_cast_weights
