@@ -31,10 +31,14 @@ copy (available < loaded weight bytes + headroom), the unload hooks restore the
 weights to their mmap file views instead -- reclaimable page cache, no anonymous
 accumulation -- and reload uses the normal model.to(gpu) path. The remapped
 state dict is stashed on the submodule at load time (shallow copy before _stage
-mutates it) so the mmap views survive for unload. LoRA/weight-patch models fall
-back to the legacy copy; file-backed views are never pinned.
+mutates it) so the mmap views survive for unload. LoRA/weight-patch models are
+covered too: patch_weight_to_device pre-seeds a file-backed base-weight backup,
+unload restores it and reload re-applies the patch. Only anonymous or
+inplace-updated backups fall back to the legacy copy; file-backed views are
+never pinned.
 """
 
+import collections
 import dataclasses
 import json
 import logging
@@ -300,16 +304,67 @@ def _should_mmap_unload(model):
     return avail < need
 
 
-def _restore_mmap_weights(model):
-    """Replace resident GPU weights with their mmap file views (CPU, reclaimable)."""
-    restored = 0
+def _is_file_backed(w):
+    st = w._qdata.untyped_storage() if isinstance(w, QuantizedTensor) else w.untyped_storage()
+    return getattr(st, "_comfy_tensor_file_slice", None) is not None
+
+
+def _file_backed_base_weight(model, key):
+    """The mmap base weight for a model key, wrapped like the resident weight."""
     cpu = torch.device("cpu")
-    for _sub_name, sub in model.named_modules():
+    for sub_name, sub in model.named_modules():
         sd = getattr(sub, "_gfx906_sd", None)
         if not sd:
             continue
+        prefix = sub_name + "." if sub_name else ""
+        if not key.startswith(prefix):
+            continue
+        mmap_view = sd.get(key[len(prefix):])
+        if mmap_view is None or mmap_view.device.type != "cpu":
+            continue
+        w = comfy.model_patcher.get_key_weight(model, key)[0]
+        if isinstance(w, QuantizedTensor):
+            return QuantizedTensor(mmap_view, w._layout_cls, w._params.to_device(cpu))
+        return mmap_view
+    return None
+
+
+def _wrap_patch_weight_to_device(original):
+    def patch_weight_to_device(self, key, device_to=None, inplace_update=False,
+                               return_weight=False, force_cast=False):
+        # Pre-seed a file-backed base-weight backup so the legacy loader does not
+        # create an anonymous CPU copy. Unload then restores this mmap backup and
+        # reload re-applies the patch from it. Quantized weights stay quantized.
+        if (not return_weight and key not in self.backup and key in self.patches
+                and not (self.weight_inplace_update or inplace_update)):
+            bw = _file_backed_base_weight(self.model, key)
+            if bw is not None:
+                self.backup[key] = collections.namedtuple(
+                    'Dimension', ['weight', 'inplace_update'])(bw, False)
+        return original(self, key, device_to, inplace_update, return_weight, force_cast)
+
+    patch_weight_to_device._gfx906_stream = True
+    return patch_weight_to_device
+
+
+def _restore_mmap_weights(model, skip_keys=frozenset()):
+    """Replace resident GPU weights with their mmap file views (CPU, reclaimable).
+
+    Keys in skip_keys (LoRA-patched weights) are left for the backup restore,
+    which carries the correct base params.
+    """
+    restored = 0
+    cpu = torch.device("cpu")
+    for sub_name, sub in model.named_modules():
+        sd = getattr(sub, "_gfx906_sd", None)
+        if not sd:
+            continue
+        prefix = sub_name + "." if sub_name else ""
         for mod_name, mod in sub.named_modules():
             if not mod_name:
+                continue
+            full_key = prefix + mod_name + ".weight"
+            if full_key in skip_keys:
                 continue
             w = getattr(mod, "weight", None)
             if w is None or w.device.type != "cuda":
@@ -333,7 +388,9 @@ def _wrap_unpatch_model(original):
     def unpatch_model(self, device_to=None, unpatch_weights=True):
         if (unpatch_weights and device_to is not None
                 and torch.device(device_to).type == "cpu" and _should_mmap_unload(self.model)):
-            n = _restore_mmap_weights(self.model)
+            # Patched weights are restored from their (file-backed) backup by the
+            # original; restore the rest to mmap here.
+            n = _restore_mmap_weights(self.model, skip_keys=set(self.backup.keys()))
             if n:
                 logging.info("gpu-tune: stream unload restored %d weights to mmap (RAM low)", n)
         return original(self, device_to, unpatch_weights)
@@ -344,15 +401,22 @@ def _wrap_unpatch_model(original):
 
 def _wrap_partially_unload(original):
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
-        # With no weight patches to preserve, a RAM-low partial unload becomes a
-        # full file-backed offload: restore every weight to mmap, mark the model
-        # unloaded and zero the loaded accounting. Reload then re-streams via the
-        # normal load path. LoRA/backup models fall back to the legacy copy.
+        # A RAM-low partial unload becomes a full file-backed offload: restore
+        # non-patched weights to mmap and patched weights from their file-backed
+        # backup, mark the model unloaded and zero the loaded accounting. Reload
+        # re-streams and re-applies patches via the normal load path. Falls back
+        # to the legacy copy if any backup is anonymous or inplace-updated.
         if (device_to is not None and torch.device(device_to).type == "cpu"
-                and not self.backup
-                and _should_mmap_unload(self.model)):
-            n = _restore_mmap_weights(self.model)
-            if n:
+                and _should_mmap_unload(self.model)
+                and all((not bk.inplace_update) and _is_file_backed(bk.weight)
+                        for bk in self.backup.values())):
+            n = _restore_mmap_weights(self.model, skip_keys=set(self.backup.keys()))
+            for key, bk in self.backup.items():
+                comfy.utils.set_attr_param(self.model, key, bk.weight)
+            if self.backup:
+                self.unpatch_hooks()
+                self.backup.clear()
+            if n or self.model.model_loaded_weight_memory:
                 self.unpin_all_weights()
                 for m in self.model.modules():
                     if hasattr(m, "comfy_patched_weights"):
@@ -408,6 +472,7 @@ def install():
     torch.nn.Module.load_state_dict = _wrap_load_state_dict(torch.nn.Module.load_state_dict)
     comfy.model_patcher.ModelPatcher.unpatch_model = _wrap_unpatch_model(comfy.model_patcher.ModelPatcher.unpatch_model)
     comfy.model_patcher.ModelPatcher.partially_unload = _wrap_partially_unload(comfy.model_patcher.ModelPatcher.partially_unload)
+    comfy.model_patcher.ModelPatcher.patch_weight_to_device = _wrap_patch_weight_to_device(comfy.model_patcher.ModelPatcher.patch_weight_to_device)
     comfy.model_management.pin_memory = _wrap_pin_memory(comfy.model_management.pin_memory)
     _PATCHED = True
     _state["reason"] = "highvram"
