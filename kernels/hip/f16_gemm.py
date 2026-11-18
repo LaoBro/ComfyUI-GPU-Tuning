@@ -49,6 +49,10 @@ def linear(x, weight, bias=None):
         return None
     if not x.is_cuda:
         return None
+    # same trap as the weight: a QuantizedTensor input reports orig_dtype fp16
+    # while data_ptr is the quantized payload
+    if getattr(x, "_layout_cls", None) is not None:
+        return None
     if not isinstance(weight, torch.Tensor) or weight.dtype != torch.float16 \
             or weight.dim() != 2 or not weight.is_contiguous():
         return None

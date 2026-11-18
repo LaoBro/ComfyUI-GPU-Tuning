@@ -152,6 +152,8 @@ _state = {
     "fp16_stream_active": 0,
     "int8_linear_act": True,
     "int8_linear_act_patched": False,
+    "f16_gemm_calls": 0,
+    "f16_gemm_cast_calls": 0,
     "qwen21_residual_fuse": True,
     "qwen21_residual_patched": False,
     "int8_tile_enabled": True,
@@ -1212,10 +1214,16 @@ def _hip_f16_gemm():
 def patch_f16_linear():
     """Run big aligned fp16 nn.Linear calls on the gfx906 GEMM, delegate the rest.
 
-    Installed on comfy.ops.disable_weight_init.Linear.forward, which
-    manual_cast.Linear inherits, so it covers the non-quantized model layers.
-    A call with LoRA weight/bias functions, a non-fp16 or unaligned shape, or a
-    decode GEMV falls through to the original rocBLAS path.
+    Two seams, because the weight lives in different places per loader:
+    * forward: the legacy --highvram path, where the weight is a plain resident
+      fp16 parameter and the kernel can bypass the cast machinery entirely.
+    * forward_comfy_cast_weights: the DynamicVRAM path, where module.weight is
+      a CPU/meta placeholder and the usable GPU tensor is what
+      CastBiasWeightContext yields (vbar-resident or staged cast buffer, patch
+      and cast functions already applied). Trying the kernel inside the
+      context keeps the async-offload buffer lifetime intact.
+    A call with LoRA weight/bias functions on the legacy seam, a non-fp16 or
+    unaligned shape, or a decode GEMV falls through to the original rocBLAS path.
     """
     import comfy.ops
 
@@ -1223,20 +1231,33 @@ def patch_f16_linear():
     if mod is None or not mod.available():
         return False
     cls = comfy.ops.disable_weight_init.Linear
-    if getattr(cls.forward, "_gfx906_f16", False):
-        return True
-    orig = cls.forward
+    if not getattr(cls.forward, "_gfx906_f16", False):
+        orig = cls.forward
 
-    def forward(self, *args, **kwargs):
-        comfy.ops.run_every_op()
-        if args and not self.weight_function and not self.bias_function:
-            out = mod.linear(args[0], self.weight, self.bias)
-            if out is not None:
-                return out
-        return orig(self, *args, **kwargs)
+        def forward(self, *args, **kwargs):
+            comfy.ops.run_every_op()
+            if args and not self.weight_function and not self.bias_function:
+                out = mod.linear(args[0], self.weight, self.bias)
+                if out is not None:
+                    _state["f16_gemm_calls"] = _state.get("f16_gemm_calls", 0) + 1
+                    return out
+            return orig(self, *args, **kwargs)
 
-    forward._gfx906_f16 = True
-    cls.forward = forward
+        forward._gfx906_f16 = True
+        cls.forward = forward
+
+    cast_orig = cls.forward_comfy_cast_weights
+    if not getattr(cast_orig, "_gfx906_f16_cast", False):
+        def forward_comfy_cast_weights(self, input):
+            with comfy.ops.CastBiasWeightContext(self, input, offloadable=True) as (weight, bias):
+                out = mod.linear(input, weight, bias)
+                if out is not None:
+                    _state["f16_gemm_cast_calls"] = _state.get("f16_gemm_cast_calls", 0) + 1
+                    return out
+                return torch.nn.functional.linear(input, weight, bias)
+
+        forward_comfy_cast_weights._gfx906_f16_cast = True
+        cls.forward_comfy_cast_weights = forward_comfy_cast_weights
     return True
 
 
