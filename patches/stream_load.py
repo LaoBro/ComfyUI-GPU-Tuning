@@ -5,11 +5,10 @@ encoder on the GPU and then copies every checkpoint tensor through host memory
 with `load_state_dict`. For a 9B int8 encoder that leaves several GB of host
 staging behind and can push a 16GB machine into swap.
 
-This patch reads each quantized weight straight from the file into VRAM through
-a small reusable pinned host buffer: a synchronous `pread` of the file slice,
-then a synchronous `copy_` to the device tensor. The host footprint is just that
-one buffer (plus reclaimable page cache for the few non-quantized tensors), so
-loading barely touches swap and re-reads little from disk.
+This patch reads each weight straight from the file into VRAM through a small
+reusable pinned host buffer: a synchronous `pread` of the file slice, then a
+synchronous `copy_` to the device tensor. The host footprint is just that one
+buffer, so loading barely touches swap and re-reads little from disk.
 
 It deliberately does NOT use comfy-aimdo's native async file reader. That reader
 keeps a single completion slot and maps/unmaps VRAM/host pages around an async
@@ -17,8 +16,11 @@ SDMA copy; on gfx906 (no XNACK retry) a copy still in flight when those pages
 move faults the GPU (mmhub0/XDMA no-retry page fault) or hangs the device. A
 synchronous pread + copy_ has no async lifetime to get wrong, and needs no aimdo
 device initialisation. The legacy ModelPatcher and its resident decode path are
-kept; only the host-side copy for quantized Linear/Embedding weights (~99% of an
-int8 checkpoint) is replaced.
+kept; only the host-side copy into CUDA modules is replaced. Quantized
+Linear/Embedding weights go through their module-specific loaders; every other
+plain parameter/buffer (fp16/bf16/fp8 diffusion weights, Conv/Norm layers,
+non-quantized text encoders, VAE) is staged by a generic
+Module._load_from_state_dict hook.
 
 Everything here is gated on --highvram and the target module being on CUDA. Any
 tensor without a file slice, or any failed read, falls back to the shipped
@@ -166,13 +168,21 @@ def _pread_slice(info, buf):
             done += n
 
 
+def _file_slice_of(t):
+    st = t._qdata.untyped_storage() if isinstance(t, QuantizedTensor) else t.untyped_storage()
+    return getattr(st, "_comfy_tensor_file_slice", None)
+
+
 def _stage_tensor_sync(src, dest):
     """Copy one CPU file-slice tensor into a same-shape device tensor, synchronously."""
-    info = getattr(src.untyped_storage(), "_comfy_tensor_file_slice", None)
-    if info is None or info.size == 0:
+    info = _file_slice_of(src)
+    size = src.numel() * src.element_size()
+    # pread reconstructs the file bytes in storage order; only a contiguous,
+    # zero-offset tensor whose nbytes match the slice can be rebuilt that way.
+    if (info is None or info.size == 0 or info.size != size
+            or src.storage_offset() != 0 or not src.is_contiguous()):
         dest.copy_(src, non_blocking=False)
         return
-    size = src.numel() * src.element_size()
     buf = _pinned_buf(size)
     _pread_slice(info, buf)
     view = buf[:size].view(src.dtype).view(src.shape)
@@ -204,7 +214,8 @@ def _stage(weight, device):
 
 def _stage_state_key(state_dict, key, device):
     weight = state_dict.get(key)
-    if weight is None or weight.device.type != "cpu":
+    if (not torch.is_tensor(weight) or weight.device.type != "cpu"
+            or _file_slice_of(weight) is None):
         return
     dest = _stage(weight, device)
     if dest is not None:
@@ -268,6 +279,32 @@ def _mixed_precision_ops(original):
     return mixed_precision_ops
 
 
+def _plain_module_load(original):
+    """Stream plain (non-QuantizedTensor) params/buffers of CUDA modules.
+
+    Covers everything the quantized hooks do not: fp16/bf16/fp8 diffusion
+    weights, Conv/LayerNorm/RMSNorm, non-quantized text encoders, VAE on GPU.
+    The stock loader then does a device-to-device copy_ into the parameter,
+    which also handles any dtype conversion. Quantized entries are already on
+    the GPU by the time this runs (staged by the module-specific hooks) and
+    are skipped by the CPU check in _stage_state_key.
+    """
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        if _state["active"]:
+            for name, p in self._parameters.items():
+                if p is not None and p.device.type == "cuda":
+                    _stage_state_key(state_dict, prefix + name, p.device)
+            for name, b in self._buffers.items():
+                if b is not None and b.device.type == "cuda":
+                    _stage_state_key(state_dict, prefix + name, b.device)
+        return original(self, state_dict, prefix, local_metadata, strict,
+                        missing_keys, unexpected_keys, error_msgs)
+
+    _load_from_state_dict._gfx906_stream = True
+    return _load_from_state_dict
+
+
 # --- File-backed unload: restore mmap views instead of anonymous CPU copies ---
 #
 # The legacy unload copies weights VRAM->CPU anonymous RAM and keeps them there
@@ -306,8 +343,7 @@ def _should_mmap_unload(model):
 
 
 def _is_file_backed(w):
-    st = w._qdata.untyped_storage() if isinstance(w, QuantizedTensor) else w.untyped_storage()
-    return getattr(st, "_comfy_tensor_file_slice", None) is not None
+    return _file_slice_of(w) is not None
 
 
 def _file_backed_base_weight(model, key):
@@ -325,7 +361,11 @@ def _file_backed_base_weight(model, key):
             continue
         w = comfy.model_patcher.get_key_weight(model, key)[0]
         if isinstance(w, QuantizedTensor):
+            if mmap_view.dtype != w._qdata.dtype or mmap_view.shape != w._qdata.shape:
+                return None
             return QuantizedTensor(mmap_view, w._layout_cls, w._params.to_device(cpu))
+        if mmap_view.dtype != w.dtype or mmap_view.shape != w.shape:
+            return None
         return mmap_view
     return None
 
@@ -348,53 +388,82 @@ def _wrap_patch_weight_to_device(original):
     return patch_weight_to_device
 
 
-def _restore_mmap_weights(model, skip_keys=frozenset()):
+def _restore_mmap_weights(model, skip_keys=frozenset(), dry_run=False):
     """Replace resident GPU parameters/buffers with their mmap file views.
 
-    Iterates every direct parameter (weight, bias, dt_bias, ...) and buffer of
-    each module and matches it against the stashed state dict by key. Keys in
-    skip_keys (LoRA-patched weights) are left for the backup restore, which
-    carries the correct base params.
+    Matches every direct parameter (weight, bias, dt_bias, ...) and buffer of
+    the model against the stashed state dicts by full key. Keys in skip_keys
+    (LoRA-patched weights) are left for the backup restore, which carries the
+    correct base params. With dry_run, only count: returns (restorable,
+    total_cuda) so callers can require an all-or-nothing takeover.
     """
-    restored = 0
-    cpu = torch.device("cpu")
+    views = {}
     for sub_name, sub in model.named_modules():
         sd = getattr(sub, "_gfx906_sd", None)
         if not sd:
             continue
         prefix = sub_name + "." if sub_name else ""
-        for mod_name, mod in sub.named_modules():
-            if not mod_name:
+        for k, v in sd.items():
+            views.setdefault(prefix + k, v)
+    restored = 0
+    cuda_total = 0
+    cpu = torch.device("cpu")
+    for mod_name, mod in model.named_modules():
+        base = mod_name + "." if mod_name else ""
+        for pname, p in mod.named_parameters(recurse=False):
+            full_key = base + pname
+            if full_key in skip_keys or p.device.type != "cuda":
                 continue
-            base = prefix + mod_name
-            for pname, p in mod.named_parameters(recurse=False):
-                full_key = base + "." + pname
-                if full_key in skip_keys or p.device.type != "cuda":
-                    continue
-                mmap_view = sd.get(mod_name + "." + pname)
-                if mmap_view is None or mmap_view.device.type != "cpu":
-                    continue
-                try:
-                    if isinstance(p, QuantizedTensor):
-                        new_w = QuantizedTensor(mmap_view, p._layout_cls, p._params.to_device(cpu))
-                    else:
-                        new_w = mmap_view
+            mmap_view = views.get(full_key)
+            if mmap_view is None:
+                # Constructed parameter (e.g. logit_scale), not a checkpoint
+                # weight: copy it to CPU anonymously and keep it out of the gate.
+                if not dry_run:
+                    comfy.utils.set_attr_param(mod, pname, p.to(cpu))
+                continue
+            cuda_total += 1
+            if mmap_view.device.type != "cpu":
+                continue
+            try:
+                if isinstance(p, QuantizedTensor):
+                    if mmap_view.dtype != p._qdata.dtype or mmap_view.shape != p._qdata.shape:
+                        continue
+                    new_w = QuantizedTensor(mmap_view, p._layout_cls, p._params.to_device(cpu))
+                else:
+                    # A post-load dtype cast (e.g. VAE .to(vae_dtype)) makes the
+                    # file view incompatible; leave those to the legacy copy.
+                    if mmap_view.dtype != p.dtype or mmap_view.shape != p.shape:
+                        continue
+                    new_w = mmap_view
+                if not dry_run:
                     setattr(mod, pname, torch.nn.Parameter(new_w, requires_grad=False))
-                    restored += 1
-                except Exception as exc:
-                    logging.warning("gpu-tune: mmap restore skipped %s: %s", full_key, exc)
-            for bname, b in mod.named_buffers(recurse=False):
-                full_key = base + "." + bname
-                if full_key in skip_keys or b is None or b.device.type != "cuda":
-                    continue
-                mmap_view = sd.get(mod_name + "." + bname)
-                if mmap_view is None or mmap_view.device.type != "cpu":
-                    continue
-                try:
+                restored += 1
+            except Exception as exc:
+                logging.warning("gpu-tune: mmap restore skipped %s: %s", full_key, exc)
+        for bname, b in mod.named_buffers(recurse=False):
+            full_key = base + bname
+            if full_key in skip_keys or b is None or b.device.type != "cuda":
+                continue
+            mmap_view = views.get(full_key)
+            if mmap_view is None:
+                # Computed buffer (sigmas, alphas_cumprod, ...), not a checkpoint
+                # weight: a few KB, just copy it to CPU and keep it out of the gate.
+                if not dry_run:
+                    mod._buffers[bname] = b.to(cpu)
+                continue
+            cuda_total += 1
+            if mmap_view.device.type != "cpu":
+                continue
+            if mmap_view.dtype != b.dtype or mmap_view.shape != b.shape:
+                continue
+            try:
+                if not dry_run:
                     mod._buffers[bname] = mmap_view
-                    restored += 1
-                except Exception as exc:
-                    logging.warning("gpu-tune: mmap restore skipped %s: %s", full_key, exc)
+                restored += 1
+            except Exception as exc:
+                logging.warning("gpu-tune: mmap restore skipped %s: %s", full_key, exc)
+    if dry_run:
+        return restored, cuda_total
     return restored
 
 
@@ -424,13 +493,17 @@ def _wrap_partially_unload(original):
                 and _should_mmap_unload(self.model)
                 and all((not bk.inplace_update) and _is_file_backed(bk.weight)
                         for bk in self.backup.values())):
-            n = _restore_mmap_weights(self.model, skip_keys=set(self.backup.keys()))
-            for key, bk in self.backup.items():
-                comfy.utils.set_attr_param(self.model, key, bk.weight)
-            if self.backup:
-                self.unpatch_hooks()
-                self.backup.clear()
-            if n or self.model.model_loaded_weight_memory:
+            skip = set(self.backup.keys())
+            restorable, cuda_total = _restore_mmap_weights(self.model, skip_keys=skip, dry_run=True)
+            # Only take over when every non-patched CUDA weight can go back to its
+            # file view; otherwise the legacy copy keeps the accounting honest.
+            if restorable == cuda_total and (restorable or self.backup):
+                n = _restore_mmap_weights(self.model, skip_keys=skip)
+                for key, bk in self.backup.items():
+                    comfy.utils.set_attr_param(self.model, key, bk.weight)
+                if self.backup:
+                    self.unpatch_hooks()
+                    self.backup.clear()
                 self.unpin_all_weights()
                 for m in self.model.modules():
                     if hasattr(m, "comfy_patched_weights"):
@@ -484,6 +557,7 @@ def install():
     if hasattr(comfy.ops, "mixed_precision_ops"):
         comfy.ops.mixed_precision_ops = _mixed_precision_ops(comfy.ops.mixed_precision_ops)
     torch.nn.Module.load_state_dict = _wrap_load_state_dict(torch.nn.Module.load_state_dict)
+    torch.nn.Module._load_from_state_dict = _plain_module_load(torch.nn.Module._load_from_state_dict)
     comfy.model_patcher.ModelPatcher.unpatch_model = _wrap_unpatch_model(comfy.model_patcher.ModelPatcher.unpatch_model)
     comfy.model_patcher.ModelPatcher.partially_unload = _wrap_partially_unload(comfy.model_patcher.ModelPatcher.partially_unload)
     comfy.model_patcher.ModelPatcher.patch_weight_to_device = _wrap_patch_weight_to_device(comfy.model_patcher.ModelPatcher.patch_weight_to_device)
@@ -496,7 +570,7 @@ def install():
 
 def summary():
     if _state["active"]:
-        text = (f"on: {_state['streamed']} quantized tensors / "
+        text = (f"on: {_state['streamed']} tensors / "
                 f"{_state['bytes'] / 1024 ** 3:.2f}GB direct")
         if _state["fallbacks"]:
             text += f", {_state['fallbacks']} fallback"
