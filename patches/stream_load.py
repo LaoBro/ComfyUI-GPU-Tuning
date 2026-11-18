@@ -28,8 +28,9 @@ Unload is file-backed too. The legacy unload copies weights VRAM->CPU anonymous
 RAM and keeps them for a fast switch-back; on a small-RAM machine two large
 models' copies coexist and thrash swap. When host RAM cannot hold the offload
 copy (available < loaded weight bytes + headroom), the unload hooks restore the
-weights to their mmap file views instead -- reclaimable page cache, no anonymous
-accumulation -- and reload uses the normal model.to(gpu) path. The remapped
+parameters and buffers to their mmap file views instead -- reclaimable page
+cache, no anonymous accumulation -- and reload uses the normal model.to(gpu)
+path. The remapped
 state dict is stashed on the submodule at load time (shallow copy before _stage
 mutates it) so the mmap views survive for unload. LoRA/weight-patch models are
 covered too: patch_weight_to_device pre-seeds a file-backed base-weight backup,
@@ -348,10 +349,12 @@ def _wrap_patch_weight_to_device(original):
 
 
 def _restore_mmap_weights(model, skip_keys=frozenset()):
-    """Replace resident GPU weights with their mmap file views (CPU, reclaimable).
+    """Replace resident GPU parameters/buffers with their mmap file views.
 
-    Keys in skip_keys (LoRA-patched weights) are left for the backup restore,
-    which carries the correct base params.
+    Iterates every direct parameter (weight, bias, dt_bias, ...) and buffer of
+    each module and matches it against the stashed state dict by key. Keys in
+    skip_keys (LoRA-patched weights) are left for the backup restore, which
+    carries the correct base params.
     """
     restored = 0
     cpu = torch.device("cpu")
@@ -363,24 +366,35 @@ def _restore_mmap_weights(model, skip_keys=frozenset()):
         for mod_name, mod in sub.named_modules():
             if not mod_name:
                 continue
-            full_key = prefix + mod_name + ".weight"
-            if full_key in skip_keys:
-                continue
-            w = getattr(mod, "weight", None)
-            if w is None or w.device.type != "cuda":
-                continue
-            mmap_view = sd.get(mod_name + ".weight")
-            if mmap_view is None or mmap_view.device.type != "cpu":
-                continue
-            try:
-                if isinstance(w, QuantizedTensor):
-                    new_w = QuantizedTensor(mmap_view, w._layout_cls, w._params.to_device(cpu))
-                else:
-                    new_w = mmap_view
-                mod.weight = torch.nn.Parameter(new_w, requires_grad=False)
-                restored += 1
-            except Exception as exc:
-                logging.warning("gpu-tune: mmap restore skipped %s: %s", mod_name, exc)
+            base = prefix + mod_name
+            for pname, p in mod.named_parameters(recurse=False):
+                full_key = base + "." + pname
+                if full_key in skip_keys or p.device.type != "cuda":
+                    continue
+                mmap_view = sd.get(mod_name + "." + pname)
+                if mmap_view is None or mmap_view.device.type != "cpu":
+                    continue
+                try:
+                    if isinstance(p, QuantizedTensor):
+                        new_w = QuantizedTensor(mmap_view, p._layout_cls, p._params.to_device(cpu))
+                    else:
+                        new_w = mmap_view
+                    setattr(mod, pname, torch.nn.Parameter(new_w, requires_grad=False))
+                    restored += 1
+                except Exception as exc:
+                    logging.warning("gpu-tune: mmap restore skipped %s: %s", full_key, exc)
+            for bname, b in mod.named_buffers(recurse=False):
+                full_key = base + "." + bname
+                if full_key in skip_keys or b is None or b.device.type != "cuda":
+                    continue
+                mmap_view = sd.get(mod_name + "." + bname)
+                if mmap_view is None or mmap_view.device.type != "cpu":
+                    continue
+                try:
+                    mod._buffers[bname] = mmap_view
+                    restored += 1
+                except Exception as exc:
+                    logging.warning("gpu-tune: mmap restore skipped %s: %s", full_key, exc)
     return restored
 
 
