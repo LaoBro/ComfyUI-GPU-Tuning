@@ -2055,6 +2055,16 @@ def patch_text_encoder():
                     if self._full_precision_mm and isinstance(weight, QuantizedTensor):
                         weight = weight.dequantize()
                     return _same_dtype(self._forward(input, weight, bias), input)
+            # Default-mode prefill (rows > 8, so _te_default_ready declined) would
+            # otherwise dequantize the whole QT in the stock context. int8 mode
+            # already sends prefill straight to F.linear on the resident QT (the
+            # int8 GEMM dequantizes in registers); use the same path here.
+            # te_default_gemv still handles decode above.
+            if not _state["te_int8"] and not isinstance(input, QuantizedTensor):
+                w = self.weight
+                if (isinstance(w, QuantizedTensor) and w.device == input.device
+                        and not self.weight_function and not self.bias_function):
+                    return _same_dtype(torch.nn.functional.linear(input, w, self.bias), input)
             return _same_dtype(previous(self, input, compute_dtype, want_requant, weight_only_quant), input)
 
         linear.forward_comfy_cast_weights = forward_comfy_cast_weights
