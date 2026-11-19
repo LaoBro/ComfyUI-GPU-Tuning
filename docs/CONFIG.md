@@ -15,11 +15,12 @@
 设置节点改动**下一次执行就生效**，不用重启。命令行复测 `benchmark()` 已删除：它没有节点注册、也没有任何调用者，长期是死代码；需要复测时直接用 `gfx906fix/` 下的独立脚本，避免再维护第三个节点。
 
 多数开关是 `on` / `off` 二态，combo 上显示的就是当前状态，默认值即内置默认。测量门/跟随 env
-的开关 `vae` / `gemv` / `image_tower` / `dit_fp16` / `fp16_trace` 多一个 `default`：
+的开关 `vae` / `gemv` / `image_tower` / `dit_fp16` 多一个 `default`：
 按 `arch/<gcn>/manifest.toml` 的实测判定或启动 env，没跑过 bench 的卡保持原路径。其余是模式或数值选择：`attention`
 （`default` + `hip`/`gemm`/`hand` + core 后端名）、`convrot`（`default` + `fused`/`butterfly`/`off`）、
 `fp16_attn`（`force`/`guarded`/`off`）、`int8_attn_rotate`（`off`/`64`/`128`）、
 `dit_fp16`（`default` + `off`/`qwen21`/`all`）、
+`fp16_trace`（`default` + `off`/`fp16`/`bf16`/`fp32`/`all`）、
 `text_encoder`（`int8`/`default`）、`text_attention`（只有 `default`）。
 
 节点里所有值都是显式的，没有“沿用启动 env”的隐式状态。文本生成的分项 env
@@ -76,21 +77,23 @@ CLIP Settings：`text_encoder`、`text_attention`、`text_gemv`、`w4a8`、`imag
   （gfx906 等，`should_use_bf16` 为 False）安装，其它卡显示 n/a。`status()` 会分别打印
   qwen21 / all 的调用次数和其中 fp32 入口的次数。旧工作流的 `qwen21_fp16=on/off` 仍分别按
   `qwen21`/`off` 解释。
-- `fp16_trace`（默认 off）：激活 fp16 路径的溢出测量。on 时给扩散模型的每个叶子模块挂
-  forward hook，记录输入/输出的 abs-max、`isfinite` 和超过 60000 的元素数；另外对
-  MiniMax H3 额外探测模块 hook 看不到的函数式位置：`_mod_scale_shift`（调制后的 norm）、
-  `_mod_gate`（gated residual）、`Attention.forward` 和 `MLP.forward`。检查都是 device 端
-  归约，前向本身不 sync，prompt 结束时一次性读回并打印：
+- `fp16_trace`（默认 off）：激活 fp16 路径的溢出测量，多态开关。`off` 关闭；dtype 名
+  `fp16` / `bf16` / `fp32` / `all` 既打开也选记录哪种 dtype——`fp16` 看正常 fp16 路径的溢出点，
+  `bf16` / `fp32` 配 `dit_fp16=off` 做参考测量（H3 的 DiT 入口是 fp32，用 `fp32`），
+  `all` 三种都记。旧值 `on` 仍打开并按 `COMFY_GPU_TUNE_FP16_TRACE_DTYPE` 记录，不破旧工作流。
+  打开时给扩散模型的每个叶子模块挂 forward hook，记录输入/输出的 abs-max、`isfinite` 和超过
+  60000 的元素数；另外对 MiniMax H3 额外探测模块 hook 看不到的函数式位置：`_mod_scale_shift`
+  （调制后的 norm）、`_mod_gate`（gated residual）、`Attention.forward` 和 `MLP.forward`。
+  检查都是 device 端归约，前向本身不 sync，prompt 结束时一次性读回并打印：
   - `overflow sites`：输出出现 inf/NaN 的模块，按调用顺序排列（后面的通常是被污染的
     下游），带 step、shape、`in -> out` 峰值、超阈值元素数和模块类名；
   - `top sites by abs-max`：按输出峰值排序的站点；`hi N` 是超过 60000 的元素数；
   - `H3 function probes`：H3 的调制/residual/Attention/MLP 结果。
-  参考测量：把 `COMFY_GPU_TUNE_FP16_TRACE_DTYPE` 设为 `bf16` 或 `fp32`，并用
-  `dit_fp16=off` 跑同一 prompt，就能拿到同一批站点的真实量级；缩放系数按
-  `S = ceil(reference_peak / 60000)` 估算（取 2 的幂并留余量），再按站点选择可精确补偿的
-  插入点（attention 输出接线性层、MLP 的 up 分支接 `fc2`、`_mod_gate` 的 `other/gate` 等），
-  思路同 ComfyUI PR #11187 的 attention /4、FFN w3 /32。打开后每个站点每次调用都多做几次
-  归约，有明显开销，定位完就关掉。`default` 跟随 `COMFY_GPU_TUNE_FP16_TRACE`，未设等于 off。
+  拿参考站点后按 `S = ceil(reference_peak / 60000)` 估算缩放系数（取 2 的幂并留余量），再按
+  站点选择可精确补偿的插入点（attention 输出接线性层、MLP 的 up 分支接 `fc2`、`_mod_gate`
+  的 `other/gate` 等），思路同 ComfyUI PR #11187 的 attention /4、FFN w3 /32。
+  打开后每个站点每次调用都多做几次归约，有明显开销，定位完就关掉。dtype 切换下一次执行
+  生效、不用重启；`default` 跟随 `COMFY_GPU_TUNE_FP16_TRACE` / `_DTYPE`，未设等于 `off`/`fp16`。
 - `int8_linear_act`（默认 on）：所有 `comfy.ops.linear_input_act` 调用点（SwiGLU / GeGLU 下投影、
   预归一化块）在 int8 权重与激活 dtype 不一致时保持权重量化。shipped 路径用
   `compute_dtype=x.dtype` 走 `cast_bias_weight`，gfx906 上“dtype 表不含 fp16 → bf16 激活 +
@@ -197,8 +200,8 @@ m ≤ 1 的解码仍走 GEMV；m < 128 直接回落 Triton（128 行 tile 在更
 | `COMFY_GPU_TUNE_GRAPH` | `1` | textgen 分项基准旋钮：权重常驻时的逐块 CUDA graph；连上节点时由 `textgen` 的 `on`/`off` 覆盖 |
 | `COMFY_GPU_TUNE_F16_GEMM` | `1`/`0` | 非量化 fp16 linear 的 HIP GEMM；`off` 强制关掉做 A/B。缺省值由 manifest 的 `feature.f16_gemm` 决定，未实测卡为 `0`。见 [GFX906_EXPERIMENTS.md](GFX906_EXPERIMENTS.md) |
 | `COMFY_GPU_TUNE_DIT_FP16` | 空 | `dit_fp16` 的 `default` 值：`off` / `qwen21` / `all`；未设时等于 `qwen21` |
-| `COMFY_GPU_TUNE_FP16_TRACE` | `0` | `fp16_trace` 的启动默认值；`1` 时即使不连节点也在前向里记录溢出点 |
-| `COMFY_GPU_TUNE_FP16_TRACE_DTYPE` | `fp16` | trace 记录的 dtype：`fp16` / `bf16` / `fp32` / `all`；参考测量用 `bf16`/`fp32` 配 `dit_fp16=off` |
+| `COMFY_GPU_TUNE_FP16_TRACE` | `0` | `fp16_trace` 的启动默认值；`1` 时即使不连节点也在前向里记录溢出点。节点显式选 `off`/dtype 名时优先于它 |
+| `COMFY_GPU_TUNE_FP16_TRACE_DTYPE` | `fp16` | trace 记录的 dtype：`fp16` / `bf16` / `fp32` / `all`；是 `fp16_trace` 的 `default` / 旧值 `on` 的回退。节点直接选 dtype 名时优先于它，下一次执行生效、不用重启 |
 | `COMFY_GPU_TUNE_ROTATE` | `1` | 解码激活旋转的 HIP butterfly 内核；`off` 回落到 Triton 做 A/B。fp16 输入下 HIP 以 fp32 累加，量化激活更准但与 Triton 不等价 |
 | `COMFY_GPU_TUNE_W4A16_HIP` | `1` | te=default 4-bit 反量化 GEMV 的 HIP 内核（`arch/gfx906/kernels/w4a16.cu`，m=1 与 m=2..8 两个入口）；`off` 回落到 Triton 的 `dequant_w4a16_kernel` 做 A/B。m>8 或不合形状的批仍走 Triton |
 | `COMFY_GPU_TUNE_W4A16_F16ACT` | `0` | 只管**带 codebook** 的检查点是否用 fp16 激活 + `v_dot2_f32_f16` 的 feed（`w4a16_gemv_h`，m=1..8，比无损 feed 快 1.05-4.89x）；代价是 16 个格点退到 fp16（fp32 输出归一化 1.6-2.6e-4、fp16 输出约 1.5 ulp），开启前按 `--sampling off` 重验生文 md5。无 codebook 的检查点不看这个开关，默认就走该 feed（均匀格点在 fp16 里精确） |

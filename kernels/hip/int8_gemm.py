@@ -11,6 +11,7 @@ node's fused convrot rotation), so only the GEMM itself differs.
 """
 
 import ctypes
+from collections import Counter
 
 import torch
 
@@ -19,6 +20,23 @@ from .. import runtime
 _LIB = None
 _V2 = None
 _PROBED = False
+
+# Why a call bailed out of the HIP kernel to Triton. Bumped only on the fallback
+# path; small Python ints, drained by the profiler report. Kept here so the
+# reason is recorded at the exact guard, not guessed later from shapes.
+_BAILS = Counter()
+
+
+def _bail(reason):
+    _BAILS[reason] += 1
+    return None
+
+
+def take_bails():
+    """Drain and return the bail-reason counts (called once per report)."""
+    out = dict(_BAILS)
+    _BAILS.clear()
+    return out
 
 # The 128-row tile wastes rows below this; measured parity up to 32 rows and a
 # win from 128 (see gfx906fix/hip_attn_v2/NOTES.md).
@@ -65,15 +83,15 @@ def linear(x, weight, weight_scale, bias=None, out_dtype=torch.float16, convrot=
     """int8 linear for large row counts, or None to let the caller fall through."""
     lib = _load()
     if lib is None:
-        return None
+        return _bail("no .so")
     if residual is not None and _V2 is None:
-        return None
+        return _bail("residual needs v2")
     if out_dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        return None
+        return _bail(f"out_dtype={out_dtype}")
     if not isinstance(x, torch.Tensor) or not x.is_contiguous():
-        return None
+        return _bail("x not tensor/contiguous")
     if weight.dtype != torch.int8 or weight.dim() != 2 or not weight.is_contiguous():
-        return None
+        return _bail("weight layout")
     if input_act not in (None, "none"):
         # the same eager activation the Triton path applies, so only the GEMM
         # implementation differs; swiglu also halves the row to match K
@@ -82,21 +100,26 @@ def linear(x, weight, weight_scale, bias=None, out_dtype=torch.float16, convrot=
     k = weight.shape[1]
     n = weight.shape[0]
     if x.shape[-1] != k:
-        return None
+        return _bail(f"K {x.shape[-1]}!={k}")
     x2 = x.reshape(-1, k)
     m = x2.shape[0]
     if m < MIN_ROWS:
-        return None
+        return _bail(f"m={m}<{MIN_ROWS}")
     if not isinstance(weight_scale, torch.Tensor):
         weight_scale = torch.tensor([float(weight_scale)], device=x.device, dtype=torch.float32)
     if weight_scale.dtype != torch.float32:
-        return None
+        return _bail("scale dtype")
     scalar = weight_scale.numel() == 1
     if not scalar and (weight_scale.numel() != n or not weight_scale.is_contiguous()):
-        return None
-    if bias is not None and (bias.dtype != torch.float32 or bias.numel() != n
-                             or not bias.is_contiguous()):
-        return None
+        return _bail("scale layout")
+    if bias is not None:
+        if bias.numel() != n or not bias.is_contiguous():
+            return _bail(f"bias layout n={bias.numel()}/{n} contig={bias.is_contiguous()}")
+        if bias.dtype != torch.float32:
+            # The C kernel reads bias as const float*. A text encoder running
+            # fp16 hands a fp16 bias here; cast it once (N elements) instead of
+            # dropping the whole GEMM to Triton. fp16 -> fp32 is exact.
+            bias = bias.float()
 
     from comfy_kitchen.backends.triton import quantization
 
@@ -108,7 +131,7 @@ def linear(x, weight, weight_scale, bias=None, out_dtype=torch.float16, convrot=
         x8, xs = quantization.triton_quantize_rowwise(x2)
     xs = xs.reshape(-1)
     if not x8.is_contiguous() or x8.dtype != torch.int8 or xs.numel() != m:
-        return None
+        return _bail("quantized layout")
 
     out = torch.empty((m, n), device=x.device, dtype=out_dtype)
     stream = torch.cuda.current_stream().cuda_stream
@@ -123,10 +146,10 @@ def linear(x, weight, weight_scale, bias=None, out_dtype=torch.float16, convrot=
         if (not isinstance(residual, torch.Tensor) or residual.dtype != out_dtype
                 or not residual.is_contiguous()
                 or tuple(residual.shape) != (*x.shape[:-1], n) or residual_scale is None):
-            return None
+            return _bail("residual layout")
         rs = residual_scale.reshape(-1)
         if rs.numel() != n:
-            return None
+            return _bail("residual_scale numel")
         if rs.dtype != torch.float32:
             rs = rs.float()
         if not rs.is_contiguous():

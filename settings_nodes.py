@@ -147,21 +147,24 @@ class GpuTuningModelSettings(io.ComfyNode):
                                        "5.02 -> 4.99 ms on to_out, about 0.1% of a step (below the pack's "
                                        "measurement noise). Needs the v2 residual epilogue in libgfx906_int8.so; "
                                        "the mixed first pass (prefix + target rows) keeps the shipped addcmul."),
-                io.Combo.Input("fp16_trace", options=["default", "off", "on"], default="default",
-                               tooltip="Overflow diagnostic for the activation fp16 path. on hooks every leaf "
-                                       "module of the diffusion model and samples input/output abs-max, "
-                                       "isfinite and the count above 60000; a prompt-end report lists the "
-                                       "modules whose output went non-finite (in call order), the top sites "
+                io.Combo.Input("fp16_trace", options=["default", "off", "fp16", "bf16", "fp32", "all"], default="default",
+                               tooltip="Overflow diagnostic for the activation fp16 path. off disables it; "
+                                       "a dtype name enables it and selects which dtype to record (fp16 for "
+                                       "<float16> overflow sites during a normal traced run; bf16 / fp32 for a "
+                                       "reference run with dit_fp16 off; all records all three). on keeps the "
+                                       "old meaning: enable with the COMFY_GPU_TUNE_FP16_TRACE_DTYPE dtype. "
+                                       "Hooks every leaf module of the diffusion model and samples input/output "
+                                       "abs-max, isfinite and the count above 60000; a prompt-end report lists "
+                                       "the modules whose output went non-finite (in call order), the top sites "
                                        "by abs-max, and (for MiniMax H3) dedicated probes for _mod_scale_shift, "
                                        "_mod_gate, Attention and MLP, which module hooks cannot see. "
-                                       "Set COMFY_GPU_TUNE_FP16_TRACE_DTYPE=bf16 or fp32 (default fp16) and run "
-                                       "with dit_fp16 off for the reference pass: compare peaks, then scale "
-                                       "S = ceil(reference_peak / 60000), ideally a power of two, like the "
-                                       "attention /4 and FFN w3 /32 workaround in ComfyUI PR #11187. "
+                                       "Compare against a reference run: scale S = ceil(reference_peak / 60000), "
+                                       "ideally a power of two, then compensate exactly where the site feeds a "
+                                       "linear or a gate (ComfyUI PR #11187: attention /4, FFN w3 /32). "
                                        "The samples are device-side reductions and the report syncs once per "
                                        "prompt, but the extra hooks and max kernels cost speed, so turn it "
-                                       "off after diagnosis. default follows COMFY_GPU_TUNE_FP16_TRACE "
-                                       "(off when unset)."),
+                                       "off after diagnosis. default follows COMFY_GPU_TUNE_FP16_TRACE / "
+                                       "COMFY_GPU_TUNE_FP16_TRACE_DTYPE (off / fp16 when unset)."),
             ],
             outputs=[io.Model.Output(display_name="model")],
         )

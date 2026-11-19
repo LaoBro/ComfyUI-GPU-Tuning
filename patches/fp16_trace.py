@@ -77,6 +77,8 @@ def set_dtype(mode):
     text = str(mode or "fp16").strip().lower().replace("torch.", "")
     if text not in DTYPE_MODES:
         text = "fp16"
+    if text == _trace_dtype:
+        return _trace_dtype
     _trace_dtype = text
     _dtypes = DTYPE_MODES[text]
     _entries.clear()
@@ -386,10 +388,10 @@ def take_report():
         lines.insert(0, f"sampled {len(entries)} calls over {steps} steps, "
                         f"{len(records)} sites (dtype {_trace_dtype}, "
                         f"{len(dtypes)} observed)")
-        lines.append("hint: compare this run with COMFY_GPU_TUNE_FP16_TRACE_DTYPE=bf16/fp32 and "
-                     "dit_fp16 off; scale S = ceil(reference_peak / 60000), ideally a power of two, "
-                     "then compensate exactly where the site feeds a linear or a gate. "
-                     "See ComfyUI PR #11187 for the attention /4 and FFN w3 /32 shape.")
+        lines.append("hint: pick a dtype in the fp16_trace node (bf16/fp32 for a reference run, "
+                     "dit_fp16 off) and compare peaks; scale S = ceil(reference_peak / 60000), "
+                     "ideally a power of two, then compensate exactly where the site feeds a "
+                     "linear or a gate. See ComfyUI PR #11187 for the attention /4 and FFN w3 /32 shape.")
     _first_report = False
     _last_peak = max(_last_peak, _sort_peak(top_peak))
     return "\n".join(lines)

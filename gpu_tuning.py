@@ -69,6 +69,8 @@ TRISTATE = ("default", "on", "off")
 # all generalizes it to every other diffusion model and stays opt-in.
 DIT_FP16_SCOPES = ("off", "qwen21", "all")
 DIT_FP16_DEFAULT = "qwen21"
+TRACE_DTYPES = ("fp16", "bf16", "fp32", "all")
+TRACE_DTYPE_DEFAULT = "fp16"
 # kwargs that keep their dtype/identity while the activation stream is fp16:
 # masks are range data, transformer_options is hook/plumbing state.
 FP16_KEEP_DTYPE = ("transformer_options", "denoise_mask", "audio_denoise_mask",
@@ -209,6 +211,29 @@ def resolve_dit_fp16(value):
     return text if text in DIT_FP16_SCOPES else DIT_FP16_DEFAULT
 
 
+def resolve_fp16_trace(value):
+    """Return (on, dtype) from a mode name; "default" follows the env.
+
+    The widget used to be on/off. "on" still means trace with the env dtype,
+    and the dtype names are the new modes: picking one both enables the trace
+    and selects what to record, so changing dtype no longer needs a restart.
+    """
+    text = "" if value is None else str(value).strip().lower()
+    env_dtype = os.getenv("COMFY_GPU_TUNE_FP16_TRACE_DTYPE", TRACE_DTYPE_DEFAULT).strip().lower()
+    if env_dtype not in TRACE_DTYPES:
+        env_dtype = TRACE_DTYPE_DEFAULT
+    if text in ("", "default"):
+        on = env_flag("COMFY_GPU_TUNE_FP16_TRACE", "0")
+        return on, env_dtype
+    if text in ("on", "1", "true", "yes"):
+        return True, env_dtype
+    if text in ("off", "0", "false", "no"):
+        return False, env_dtype
+    if text in TRACE_DTYPES:
+        return True, text
+    return False, env_dtype
+
+
 def textgen_requested(name):
     override = _state.get("textgen_override")
     if override is not None:
@@ -259,9 +284,10 @@ def _init_env_settings():
                               if item.strip()}
     _state["te_dequant_env"] = os.getenv("COMFY_GPU_TUNE_TE_DEQUANT", "").strip().lower()
     _state["dit_fp16"] = resolve_dit_fp16(None)
-    _state["fp16_trace"] = env_flag("COMFY_GPU_TUNE_FP16_TRACE", "0")
-    _fp16_trace.set_dtype(os.getenv("COMFY_GPU_TUNE_FP16_TRACE_DTYPE", "fp16"))
-    _fp16_trace.set_enabled(_state["fp16_trace"])
+    trace_on, trace_dtype = resolve_fp16_trace(None)
+    _state["fp16_trace"] = trace_on
+    _fp16_trace.set_dtype(trace_dtype)
+    _fp16_trace.set_enabled(trace_on)
 
 
 def arch_name():
@@ -1799,11 +1825,10 @@ def configure(attention=None, convrot=None, profile=None, text_encoder=None,
     if dit_fp16 is not None:
         _state["dit_fp16"] = resolve_dit_fp16(dit_fp16)
     if fp16_trace is not None:
-        want = flag_value(fp16_trace)
-        if want is None:
-            want = env_flag("COMFY_GPU_TUNE_FP16_TRACE", "0")
-        _state["fp16_trace"] = want
-        _fp16_trace.set_enabled(want)
+        trace_on, trace_dtype = resolve_fp16_trace(fp16_trace)
+        _state["fp16_trace"] = trace_on
+        _fp16_trace.set_dtype(trace_dtype)
+        _fp16_trace.set_enabled(trace_on)
     if int8_linear_act is not None:
         _state["int8_linear_act"] = resolve_flag(int8_linear_act, True)
     if qwen21_residual_fuse is not None:
@@ -3436,6 +3461,12 @@ def report_lines():
         gemv = _state.pop("int8_gemv_prompt", 0)
         tile = _state.pop("int8_tile_prompt", 0)
         lines.append(f"int8 linear: {gemm} hip gemm / {gemv} gemv / {tile} triton this prompt")
+        gemm_module = _state.get("hip_gemm_module")
+        bails = gemm_module.take_bails() if gemm_module is not None else {}
+        if bails:
+            detail = ", ".join(f"{why} x{n}" for why, n in
+                               sorted(bails.items(), key=lambda kv: -kv[1]))
+            lines.append(f"  hip gemm bails: {detail}")
     return lines
 
 

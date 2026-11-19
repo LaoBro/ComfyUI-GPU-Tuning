@@ -223,7 +223,7 @@ def summary(clock_before=None, clock_after=None):
         )
         shapes = _shapes.get(label)
         if shapes:
-            top = sorted(shapes.items(), key=lambda kv: -kv[1])[:3]
+            top = sorted(shapes.items(), key=lambda kv: -kv[1])[:8]
             lines.append("  " * (DEPTH[label] + 1) + "shapes " + ", ".join(
                 f"{shape} {dtype} x{count}" for (shape, dtype), count in top))
     _shapes.clear()

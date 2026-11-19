@@ -7,3 +7,6 @@ __pycache__/
 
 # Working handoff notes (local scratch, not part of the node pack).
 docs/HANDOFF.md
+
+# Local tuning notes (not part of the node pack).
+docs/H3_TUNING.md
