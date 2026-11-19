@@ -186,7 +186,17 @@ class GatedDeltaNet(nn.Module):
             return self.out_proj(core_attn_out.reshape(batch_size, seq_len, -1)), past_key_value
 
         mixed_qkv = proj.transpose(1, 2)  # [B, conv_dim, seq_len]
-        if use_recurrent and not isinstance(self.in_proj_a.weight, QuantizedTensor):
+        # LoRA lives on the cast seam (weight_lowvram_function in dynamic, weight_function
+        # in legacy lowvram); module.weight is the unpatched base and its identity is stable,
+        # so _merged_ab would silently drop the patch and never rebuild the cache. Let the
+        # Linear wrapper apply the patch instead.
+        ab_patched = (
+            getattr(self.in_proj_a, "weight_lowvram_function", None) is not None
+            or getattr(self.in_proj_b, "weight_lowvram_function", None) is not None
+            or bool(getattr(self.in_proj_a, "weight_function", None))
+            or bool(getattr(self.in_proj_b, "weight_function", None))
+        )
+        if use_recurrent and not ab_patched and not isinstance(self.in_proj_a.weight, QuantizedTensor):
             # one merged GEMV for the two 32-row gates instead of two launches
             rows = x.reshape(-1, x.shape[-1])
             w_ab = self._merged_ab(rows)
