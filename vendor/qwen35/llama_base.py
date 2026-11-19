@@ -1152,6 +1152,23 @@ class BaseGenerate:
         if (isinstance(weight, QuantizedTensor) and weight.device == input.device
                 and not module.weight_function and not module.bias_function):
             return torch.nn.functional.linear(input, weight, None)
+        # DynamicVRAM: module.weight is a CPU placeholder; the usable GPU weight
+        # is what the cast context yields. Open it at the weight's own dtype so
+        # the QT survives, and run the same quantized-head check on it. The
+        # fallback dequantizes in the activation dtype (bf16 would round every
+        # int8*scale product).
+        if hasattr(module, "_v") and weight is not None:
+            with comfy.ops.CastBiasWeightContext(module, input=None, dtype=weight.dtype,
+                                                 device=input.device, bias_dtype=input.dtype,
+                                                 offloadable=True) as (w, _bias):
+                if (isinstance(w, QuantizedTensor) and w.device == input.device
+                        and not module.weight_function and not module.bias_function):
+                    return torch.nn.functional.linear(input, w, None)
+                if w.dtype != input.dtype:
+                    w = w.to(input.dtype)
+                if isinstance(w, QuantizedTensor):
+                    w = w.dequantize()
+                return torch.nn.functional.linear(input, w, None)
         if not module.comfy_cast_weights:
             return torch.nn.functional.linear(input, module.weight.to(x), None)
         with comfy.ops.CastBiasWeightContext(module, input, offloadable=True) as (weight, _bias):

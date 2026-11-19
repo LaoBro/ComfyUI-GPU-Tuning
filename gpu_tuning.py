@@ -138,6 +138,8 @@ _state = {
     "text_gemv_enabled": True,
     "te_gemv_calls": 0,
     "te_plain_calls": 0,
+    "logits_calls": 0,
+    "logits_cast_calls": 0,
     "w4a8_module": None,
     "w4a8_calls": 0,
     "amax_guard": True,
@@ -2073,7 +2075,12 @@ def patch_logits():
     unchanged on real activations: argmax and top-5 identical, max |dlogit|
     0.078 on a 16.4 scale. Follows the CLIP node's text_encoder switch, since it
     is the same int8 approximation the encoder already makes.
+
+    Like the TE seam, a second branch serves DynamicVRAM: module.weight is a
+    CPU placeholder there, so the cast context is opened once (at the weight's
+    own dtype, keeping the QT) and the same checks run on the yielded tensor.
     """
+    import comfy.ops
     import comfy.text_encoders.llama as llama
     from comfy_kitchen.tensor import QuantizedTensor
 
@@ -2088,12 +2095,34 @@ def patch_logits():
         if _state["te_int8"]:
             if (isinstance(weight, QuantizedTensor) and weight.device == last.device
                     and not module.weight_function and not module.bias_function):
+                _state["logits_calls"] = _state.get("logits_calls", 0) + 1
                 return torch.nn.functional.linear(last, weight, None)
         else:
             if _te_default_ready(module, last):
                 out = te_default_gemv(module, last)
                 if out is not None:
                     return out
+        if hasattr(module, "_v") and weight is not None:
+            with comfy.ops.CastBiasWeightContext(module, input=None, dtype=weight.dtype,
+                                                 device=last.device, bias_dtype=last.dtype,
+                                                 offloadable=True) as (w, _bias):
+                if _state["te_int8"]:
+                    if (isinstance(w, QuantizedTensor) and w.device == last.device
+                            and not module.weight_function and not module.bias_function):
+                        _state["logits_cast_calls"] = _state.get("logits_cast_calls", 0) + 1
+                        return torch.nn.functional.linear(last, w, None)
+                else:
+                    if _te_default_ready(module, last, w, _bias):
+                        out = te_default_gemv(module, last, w, _bias)
+                        if out is not None:
+                            return out
+                # stock fallback: dequantize in the activation dtype, not the
+                # weight's orig_dtype (bf16 would round every int8*scale)
+                if w.dtype != last.dtype:
+                    w = w.to(last.dtype)
+                if isinstance(w, QuantizedTensor):
+                    w = w.dequantize()
+                return torch.nn.functional.linear(last, w, None)
         return original(self, x)
 
     logits._gfx906_logits = True
