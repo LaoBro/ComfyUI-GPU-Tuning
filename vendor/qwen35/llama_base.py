@@ -1206,7 +1206,12 @@ class BaseGenerate:
 
         compile_allocations = self.model.graph_dynamic_vbar_blocks and comfy.model_prefetch.malloc_graph_enabled(device)
         decode_buffers = None
-        if compile_allocations and not comfy.model_management.args.disable_cuda_graphs:
+        # Static decode buffers must not depend on malloc-graph support: CUDA
+        # graphs bake tensor addresses, and without the buffers the per-step
+        # RoPE cos/sin allocations rotate, so every pure replay reads the
+        # capture step's stale rope. gfx906 has no hipMallocAsync, so
+        # compile_allocations is False there while the resident graphs still run.
+        if self.model.graph_dynamic_vbar_blocks and not comfy.model_management.args.disable_cuda_graphs:
             init_decode_buffers = getattr(self.model, "init_decode_buffers", None)
             if init_decode_buffers is not None:
                 decode_buffers = init_decode_buffers(embeds.shape[0], device, execution_dtype)
