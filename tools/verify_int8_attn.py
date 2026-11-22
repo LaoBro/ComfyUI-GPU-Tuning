@@ -59,21 +59,21 @@ def run(name, shape, rotate, hkv=None, outlier=0.0):
         k[..., 0] *= outlier
     scale = d ** -0.5
 
-    out = hip_attn_i8.attention(q, k, v, rotate=rotate)
+    out = attention_i8.attention(q, k, v, rotate=rotate)
     assert out.shape == q.shape and out.dtype == torch.float16
 
-    q8, qs = hip_attn_i8.quantize_qk(q, rotate)
-    k8, ks = hip_attn_i8.quantize_qk(k, rotate)
-    vq, vs = hip_attn_i8.quantize_v(v)
+    q8, qs = attention_i8.quantize_qk(q, rotate)
+    k8, ks = attention_i8.quantize_qk(k, rotate)
+    vq, vs = attention_i8.quantize_v(v)
     dq = q8.float() * qs.unsqueeze(-1)
     dk = k8.float() * ks.unsqueeze(-1)
     # invert the rotation for the reference only; the kernel already ran on
     # the rotated forms and that is the point of the transform
     if rotate:
         g = min(rotate, d)
-        hv = hip_attn_i8._hadamard(g, q.device, torch.float32)
-        dq = hip_attn_i8._rotate(dq, g, hv)
-        dk = hip_attn_i8._rotate(dk, g, hv)
+        hv = attention_i8._hadamard(g, q.device, torch.float32)
+        dq = attention_i8._rotate(dq, g, hv)
+        dk = attention_i8._rotate(dk, g, hv)
     n = vq.shape[2] * 4
     dv = (vq.view(torch.int8).reshape(b, v.shape[2], n // 4, d, 4)
           .permute(0, 1, 2, 4, 3).reshape(b, v.shape[2], n, d)
@@ -90,7 +90,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--shapes", default="small,mid,tail,gqa")
     args = parser.parse_args()
-    if not hip_attn_i8.available():
+    if not attention_i8.available():
         print("INT8 attention kernel is not built or not on gfx906")
         return 1
     worst = 0.0
@@ -103,7 +103,31 @@ def main():
     print("\noutlier channel (q/k channel 0 x40), mid shape:")
     for rotate in (0, 64, 128):
         run("outlr", SHAPES["mid"], rotate, outlier=40.0)
-    return 0
+
+    # The patched prequantize path centres K before int8 quantization. A common
+    # offset in K is softmax-invariant but blows up int8 range without centring.
+    import gpu_tuning as tuning
+    import comfy_kitchen as ck
+
+    tuning.apply()
+    tuning.configure(int8_attn="on", int8_attn_rotate="128")
+    print("\npatched prequantize, K with a common offset [B,H,S,D]:")
+    ok = True
+    b, h, s, d = 1, 8, 512, 128
+    for offset in (0.0, 5.0, 10.0):
+        torch.manual_seed(11)
+        q = torch.randn(b, h, s, d, device="cuda", dtype=torch.float32)
+        k = torch.randn(b, h, s, d, device="cuda", dtype=torch.float32) + offset
+        v = torch.randn(b, h, s, d, device="cuda", dtype=torch.float32)
+        score = torch.einsum("bhqd,bhkd->bhqk", q, k) * (d ** -0.5)
+        ref = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(score, -1), v)
+        packed = ck.prequantize_int8_attention(q, k, v)
+        assert packed.fallback is None
+        out = ck.int8_attention_from_prequantized(packed)
+        e = ((out.float() - ref).norm() / ref.norm()).item()
+        print(f"offset {offset:4.1f}  relL2 {e:.2e}")
+        ok = ok and e < 0.02
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

@@ -24,7 +24,8 @@ sys.path.insert(0, ROOT)
 from kernels.hip import attention_i8 as hip_attn_i8  # noqa: E402
 from kernels.hip import attention as hip_attention  # noqa: E402
 
-SHAPES = ("1024x1024x16x128", "256x1024x8x128", "512x512x20x64", "4096x256x4x128")
+SHAPES = ("1024x1024x16x128", "256x1024x8x128", "512x512x20x64",
+          "4096x256x4x128", "19811x19811x56x128")
 
 
 def parse(text):

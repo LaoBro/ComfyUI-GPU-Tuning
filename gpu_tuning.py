@@ -23,11 +23,13 @@ try:
     from .patches.profiler import set_enabled as _set_profiler
     from .patches.profiler import enabled as _profiler_enabled
     from .patches import compat, fp16_trace as _fp16_trace
+    from .patches.sol_attn import patch_sol_attn
 except ImportError:
     from patches.profiler import patch_prompt_end as _patch_prompt_end
     from patches.profiler import set_enabled as _set_profiler
     from patches.profiler import enabled as _profiler_enabled
     from patches import compat, fp16_trace as _fp16_trace
+    from patches.sol_attn import patch_sol_attn
 
 INT8_TILE = {"block_m": 128, "block_n": 256, "block_k": 32, "group_size_m": 8}
 INT8_WARPS = 4
@@ -148,6 +150,9 @@ _state = {
     "int8_attn_enabled": False,
     "int8_attn_rotate": 128,
     "int8_attn_patched": False,
+    "sol_attn_enabled": True,
+    "sol_attn_patched": False,
+    "sol_attn_calls": 0,
     "qwen21_int8_cache": False,
     "qwen21_int8_patched": False,
     "dit_fp16": DIT_FP16_DEFAULT,
@@ -1588,6 +1593,13 @@ def patch_int8_attention():
         qt = q.transpose(1, 2).contiguous()
         kt = k.transpose(1, 2).contiguous()
         vt = v.transpose(1, 2).contiguous()
+        # Subtracting one vector from every key adds the same constant to every
+        # score row, so softmax is unchanged; it only frees int8 range for the
+        # part of K that actually discriminates. comfy_kitchen's fused path and
+        # SageAttention's smooth_k do the same. Without this a common offset in
+        # K (q_norm/RMSNorm does not centre) inflates output relL2 past 0.1.
+        kmean = kt.float().mean(dim=1, keepdim=True).to(kt.dtype)
+        kt = kt - kmean
         rot = _state.get("int8_attn_rotate", 128)
         p.q8, p.qs = mod.quantize_qk(qt, rot)
         p.k8, p.ks = mod.quantize_qk(kt, rot)
@@ -3406,6 +3418,7 @@ def apply():
     if on_amd:
         _install("attention", patch_attention)
         _install("int8 attention", patch_int8_attention)
+        _install("sol attn", patch_sol_attn)
     logging.info(
         "gpu-tuning active: int8 linear %s%s%s, convrot %s, vae %s, qkv %s, attention %s%s%s%s, "
         "text encoder %s + lm_head, encoder attention %s, textgen %s",
@@ -3450,6 +3463,9 @@ def report_lines():
                      f" gemm {cast['gemm']}, sdpa {cast['sdpa']})")
         for k in cast:
             cast[k] = 0
+    calls = _state.pop("sol_attn_calls", 0)
+    if calls:
+        lines.append(f"sol attn (gfx906): {calls} calls this prompt")
     if _state.get("qwen21_int8_cache"):
         takes = _state.pop("qwen21_prompt_takes", 0)
         calls = _state.pop("qwen21_prompt_calls", 0)
@@ -3611,6 +3627,7 @@ def status():
         + (f", {_state.get('int8_attn_calls', 0)} calls / {_state.get('int8_attn_fallbacks', 0)} fallback"
            if _state.get("int8_attn_calls") or _state.get("int8_attn_fallbacks") else "")
         if _state.get("int8_attn_patched") else "int8 attention n/a",
+        "sol attn gfx906" if _state.get("sol_attn_patched") else "sol attn n/a",
         f"image tower {'weight dtype + patch gemm' if _state['vision_enabled'] else 'shipped path'}",
         f"resident graph {'on' if _state.get('resident_graph') else 'off'}",
         f"compat core {compat.summary()}",
