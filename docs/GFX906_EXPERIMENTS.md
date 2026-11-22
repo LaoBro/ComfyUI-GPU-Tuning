@@ -206,6 +206,24 @@ bank conflict、barrier 都不是瓶颈。根子是 `TQ=2` 时每 lane 只有 2 
 要先解决累加器占约 80 个寄存器、TQ 上不去的根子。唯一落地的指令级优化是 `VKEY` 分支把
 `255.f/mx` 换成 `v_rcp_f32`（+1.4~3%，1 ulp 代价，verify 脚本数字逐行不变）。
 
+2026-11-23 三种 QK/PV 高复用分块均实测为负，已回退（H3 19811² h56 d128，基线 652 ms）：
+- `TQ=4` 改 4 Q 行 × 16 key 组、NQ 仍 64、256 线程：QK/PV 的 LDS 读从 2.5/2.25 B/dot4 降到 2.0/1.5 且保持 8 波，但 d128 在 128 VGPR 下 spill 39-41；H3 902 ms，1024² d128 0.78 ms（基线 0.61）。
+- `TQ=4` 改 32-key tile：QK 累加器减半，但 LDS 允许 2 block/CU 时 spill 137-145；把 PV 按输出维分块后 spill 归零，代价是 `accp` 退化为动态索引的本地内存，H3 2.27 s。
+- 512 线程、8 warp 分 key 半区和 V 维度：d128 spill 约 50；d64 零 spill 但仍慢 1.48×，H3 1.16 s。
+结论：当前 80 个累加器寄存器是硬约束；任何 TQ=4 变体都把其抬到 128 VGPR 以上，spill 损失超过 LDS 复用收益。
+
+寄存器削减试验（同日）：把 `accq`/`acci` 手工合并为同一 `int acc[TQ][DPT]` 后 VGPR/spill
+逐项不变，编译器本来就在复用这段生命周期；把 PV 的 `acci` 去掉、每个 `dot4u` 直接反量化
+进 `accp` 后 d128 spill 从 5-6 涨到 85-111，因为 `pa`/`bias`/`vf`/dot 临时值同时活跃。
+两条路都已回退；要减寄存器必须减 **persistent `accp`**，而不是临时 int 累加器。
+
+2026-11-23 落地：`d128` 的 `accp` 取 1/4（每 lane 8 个 dim、每行 32 个 dim）放 LDS，
+以 `__half` 存储，每次在线最大值缩放和 PV 合并时读回 fp32 再写回；LDS 只增 4 KB，
+d128 仍是 2 block/CU。d128/TQ2 的 VGPR 仍 128，但 spill 从 5-6 降到 3；H3
+19811² h56 d128 内核从约 653 ms 降到 642 ms，1024² d128 从 0.63 降到 0.60 ms，
+数值回归逐项不变（worst dequantized relL2 5.66e-3）。d64 不开这条路：它的 1/4
+维度不与 lane 的 4-dim 块对齐，索引会越界。
+
 接入点 `patch_int8_attention` 替换 comfy_kitchen 四个入口并注册 `comfy_kitchen_int8`，默认
 **关**（节点 `int8_attn=on` 打开）。尚未覆盖：带 mask 的调用、D=256、comfy_kitchen 的 K 平移。
 

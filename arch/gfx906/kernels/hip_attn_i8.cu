@@ -86,6 +86,7 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
     constexpr int TPR = 8 / TQ;        // threads per Q row
     constexpr int QCH = CPT / TPR;     // Q chunks per thread
     constexpr int NQCH = NK / 16;      // 16-key PV steps per tile
+    constexpr int LDS_D = HDT == 128 ? DPT / 4 : 0;
     constexpr int KB = NQ > HDT ? NQ : HDT;   // K tile (NK x HDT) or P tile (NQ x NK)
     const int SK = SP + ST;
 
@@ -95,6 +96,10 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
     __shared__ float Sk[NK];
     __shared__ float Sv[HDT];
     __shared__ float Svk[VKEY ? NK : 1];
+    // One quarter of the fp32 output accumulators lives in LDS as fp16: it is
+    // 4 KB instead of 8 KB, so d128 still fits two blocks per CU. The other
+    // three quarters stay in registers.
+    __shared__ __half Acl[NQ * (LDS_D ? HDT / 4 : 1)];
 
     const int bh = blockIdx.y;
     const int b = bh / H, h = bh - b * H;
@@ -160,12 +165,17 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
         }
     };
 
+    if constexpr (LDS_D > 0) {
+        for (int idx = threadIdx.x; idx < NQ * (HDT / 4); idx += NT)
+            Acl[idx] = __float2half(0.f);
+    }
+
     int accq[TQ][TK];
-    float accp[TQ][DPT];
+    float accp[TQ][DPT - LDS_D];
 #pragma unroll
     for (int t = 0; t < TQ; ++t) {
 #pragma unroll
-        for (int d = 0; d < DPT; ++d) accp[t][d] = 0.f;
+        for (int d = 0; d < DPT - LDS_D; ++d) accp[t][d] = 0.f;
     }
     float m_run[TQ], l_run[TQ];
 #pragma unroll
@@ -282,7 +292,14 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
             pscale[t] = sp;
             corr[t] = 128 * wave_sumi3(pq);
 #pragma unroll
-            for (int d = 0; d < DPT; ++d) accp[t][d] *= a;
+            for (int d = 0; d < DPT - LDS_D; ++d) accp[t][d] *= a;
+            if constexpr (LDS_D > 0) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int ai = row[t] * (HDT / 4) + 4 * j + k;
+                    Acl[ai] = __float2half(__half2float(Acl[ai]) * a);
+                }
+            }
             const int seg = j >> 1;
             u2 st = {ph[0], ph[1]};
             *(u2*)(Ks + row[t] * NK + ((seg ^ (row[t] & 3)) * 16) + ((j & 1) * 8)) = st;
@@ -325,16 +342,27 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
             const int cf = corr[t];
 #pragma unroll
             for (int i = 0; i < DPT / 4; ++i) {
+                const bool in_lds = LDS_D > 0 && i == DPT / 4 - 1;
                 if (VKEY) {
 #pragma unroll
-                    for (int k = 0; k < 4; ++k)
-                        accp[t][4 * i + k] += pa * (float)(acci[t][4 * i + k] - cf);
+                    for (int k = 0; k < 4; ++k) {
+                        const float add = pa * (float)(acci[t][4 * i + k] - cf);
+                        if (in_lds) {
+                            const int ai = row[t] * (HDT / 4) + 4 * j + k;
+                            Acl[ai] = __float2half(__half2float(Acl[ai]) + add);
+                        } else accp[t][4 * i + k] += add;
+                    }
                 } else {
                     const u4 vw = *(const u4*)&Sv[4 * j + 32 * i];
                     const float* vf = (const float*)&vw;
 #pragma unroll
-                    for (int k = 0; k < 4; ++k)
-                        accp[t][4 * i + k] += pa * vf[k] * (float)(acci[t][4 * i + k] - cf);
+                    for (int k = 0; k < 4; ++k) {
+                        const float add = pa * vf[k] * (float)(acci[t][4 * i + k] - cf);
+                        if (in_lds) {
+                            const int ai = row[t] * (HDT / 4) + 4 * j + k;
+                            Acl[ai] = __float2half(__half2float(Acl[ai]) + add);
+                        } else accp[t][4 * i + k] += add;
+                    }
                 }
             }
         }
@@ -350,7 +378,10 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
 #pragma unroll
         for (int i = 0; i < DPT / 4; ++i)
 #pragma unroll
-            for (int k = 0; k < 4; ++k) o[i][k] = accp[t][4 * i + k] * rcp;
+            for (int k = 0; k < 4; ++k) {
+                const int ai = row[t] * (HDT / 4) + 4 * j + k;
+                o[i][k] = (LDS_D > 0 && i == DPT / 4 - 1 ? __half2float(Acl[ai]) : accp[t][4 * i + k]) * rcp;
+            }
         if (unrotate) {
             // the cache stores V in the H64 basis, so the result comes back rotated;
             // H64 = H4 (x) H4 (x) H4 over each 64-dim group, with the digits being k
