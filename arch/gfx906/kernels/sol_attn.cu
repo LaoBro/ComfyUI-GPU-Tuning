@@ -290,23 +290,38 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
         }
         // Upstream's token_aug mode attends the unrouted tail exactly against
         // the block centroids instead of using the per-block pooled terms.
+        //
+        // Lane j already owns this row's DPT output dims (see cvreg below), so
+        // it takes the matching 8-dim chunks of the centroid dot and the eight
+        // j-lanes fold with three shuffles. Every lane needs the whole score:
+        // the running max and denominator are per-lane, and the pooled output
+        // value is already sliced by j. Recomputing all 128 dims in every lane,
+        // as the single-token loop above does, repeats the same dot 8x.
         float cvreg[DPT];
+        const int8_t* routed = exact_map + (bh * N + qb) * N;
         for (int blk = 0; blk < N; ++blk) {
-            if (exact_map[(bh * N + qb) * N + blk]) continue;
+            if (routed[blk]) continue;
             const int64_t coff = (int64_t)(bh * N + blk) * HDT;
 #pragma unroll
             for (int t = 0; t < TQ; ++t) st[t] = 0.f;
 #pragma unroll
-            for (int dstep = 0; dstep < CPT; ++dstep) {
-                const u4 kw = *(const u4*)(kc_pool + coff + dstep * 8);
+            for (int u = 0; u < DPT / 8; ++u) {
+                const int chunk = j * (DPT / 8) + u;
+                const u4 kw = *(const u4*)(kc_pool + coff + chunk * 8);
 #pragma unroll
                 for (int t = 0; t < TQ; ++t) {
-                    const u4 qw = *(const u4*)(Qs + row[t] * HDT + ((dstep ^ (row[t] & 7)) * 8));
+                    const u4 qw = *(const u4*)(Qs + row[t] * HDT + ((chunk ^ (row[t] & 7)) * 8));
                     st[t] = dot2(qw.x, kw.x, st[t]);
                     st[t] = dot2(qw.y, kw.y, st[t]);
                     st[t] = dot2(qw.z, kw.z, st[t]);
                     st[t] = dot2(qw.w, kw.w, st[t]);
                 }
+            }
+#pragma unroll
+            for (int t = 0; t < TQ; ++t) {
+                st[t] += __shfl_xor(st[t], 8, 64);
+                st[t] += __shfl_xor(st[t], 16, 64);
+                st[t] += __shfl_xor(st[t], 32, 64);
             }
 #pragma unroll
             for (int d = 0; d < DPT; ++d) cvreg[d] = vc_pool[coff + DPT * j + d];
