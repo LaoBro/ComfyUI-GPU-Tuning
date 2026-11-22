@@ -25,6 +25,33 @@ def compare(q, k, v, label, **kwargs):
     return cos > 0.998
 
 
+def exact_tail_follows_blocks():
+    """The centroid tail must score each block against its own centroid.
+
+    Per-block offsets make every centroid distinct, so a centroid buffer whose
+    n and h axes are swapped scores the tail against another block and lands
+    far from dense attention. Uniform random data hides that: every centroid is
+    near zero and any permutation looks the same.
+    """
+    t, heads, blk = 1024, 8, 64
+    torch.manual_seed(5)
+    blocks = t // blk
+    k_off = torch.randn(blocks, heads, 128, device="cuda") * 3.0
+    v_off = torch.randn(blocks, heads, 128, device="cuda") * 3.0
+    which = torch.arange(t, device="cuda") // blk
+    q = torch.randn(1, t, heads, 128, device="cuda", dtype=torch.float16)
+    k = (torch.randn(t, heads, 128, device="cuda") + k_off[which]).half().unsqueeze(0)
+    v = (torch.randn(t, heads, 128, device="cuda") + v_off[which]).half().unsqueeze(0)
+    got = kernel.sol_attn(q, k, v, tau=1.0, exact_tail=True)
+    heads_first = lambda x: x[0].permute(1, 0, 2).unsqueeze(0)
+    expect = torch.nn.functional.scaled_dot_product_attention(
+        heads_first(q), heads_first(k), heads_first(v)).squeeze(0).permute(1, 0, 2)
+    cos = torch.nn.functional.cosine_similarity(
+        got.float().flatten(), expect.float().flatten(), dim=0).item()
+    print(f"{'exact_tail vs dense':32s} cos {cos:.6f}")
+    return cos > 0.98
+
+
 def main():
     torch.manual_seed(42)
     b, h, d = 1, 4, 128
@@ -52,6 +79,7 @@ def main():
     finite = bool(torch.isfinite(aug).all())
     print(f"{'token_aug=64 (smoke)':32s} finite {finite}")
     ok.append(finite)
+    ok.append(exact_tail_follows_blocks())
 
     import comfy_kitchen as ck
     from patches.sol_attn import patch_sol_attn

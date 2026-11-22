@@ -129,7 +129,9 @@ def route(q, k, v, tau, scale, sink_blocks, sink_q, key_bias, topk_ratio, block_
     # Exact per-row scoring against block centroids is what removes the
     # 64-token seams; it does not require the expensive extra-token loop.
     if exact_tail or token_aug:
-        kc16 = kcc.contiguous().half()
+        # the kernel indexes both pooled tensors as [b, h, n, d]; vc is
+        # permuted below for the same reason
+        kc16 = kcc.permute(0, 2, 1, 3).contiguous().half()
         vc32 = vc.permute(0, 2, 1, 3).contiguous()
         exact_map = exact.to(torch.int8)
     else:
