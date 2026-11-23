@@ -6,6 +6,7 @@
 **本文只讲方法和判断，不放实测数字。** gfx906 的实测边界与「不要再做」的结论见
 [GFX906.md](GFX906.md)，实测数字、结论摘要和 gfx906 专属硬件限制见
 [GFX906_EXPERIMENTS.md](GFX906_EXPERIMENTS.md)（归档，单次实验过程已精简，不参与判断）。
+给 RDNA2 / gfx103x 改内核（32-lane wavefront）的专门方法见 [RDNA2_KERNELS.md](RDNA2_KERNELS.md)。
 
 ## 先判断值不值得写
 
@@ -125,6 +126,10 @@ int8 GEMM 就是被 211 VGPR 钉在 4 波、后来靠 124 VGPR 上到 8 波快 1
 
 ## 参考资料
 
+- **RDNA2 / gfx103x**：[RDNA2_KERNELS.md](RDNA2_KERNELS.md)（三类内核的 64→32 改法）、
+  [RDNA2_PORTABILITY.md](RDNA2_PORTABILITY.md)（可移植性审查）。参考源码用本节点
+  自己的 `arch/gfx906/kernels/int8_gemm.cu`；外部 RDNA2 实现只作文档链接
+  （见 RDNA2_KERNELS.md 末节）。
 - **可照抄的模板**：`kernels/hip/attention.py` / `kernels/hip/int8_gemm.py` / `kernels/hip/rotate.py`
   （loader 与回落）、`arch/gfx906/kernels/*.cu`（内核）、
   `tools/build_hip_attn.py`（构建）、`kernels/registry.py` / `contract.py`
