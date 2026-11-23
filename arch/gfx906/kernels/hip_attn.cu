@@ -37,11 +37,19 @@ __device__ __forceinline__ uint32_t pk_hi(uint32_t a, uint32_t b) { return __byt
 __device__ __forceinline__ int imin(int a, int b) { return a < b ? a : b; }
 
 // q/k/v/out are [B, S, H, HDT] fp16 contiguous.
-template <int HDT>
+//
+// SPARSE walks a per (head, 128-row query tile) list of 64-key blocks instead
+// of every block. idx holds the ids, counts how many are real, and valid the
+// real key rows of each block (a block's rows are always a prefix, the tiling
+// invariant the Veda sparse-attention layout keeps). The dense entry point
+// below is unchanged and passes the full range, so both share one kernel body.
+template <int HDT, bool SPARSE>
 __global__ void __launch_bounds__(NT, 1)
 attn_fwd_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
                 const __half* __restrict__ v, __half* __restrict__ out,
-                int SQ, int SK, int H, float sm_scale) {
+                int SQ, int SK, int H, float sm_scale,
+                const int* __restrict__ idx, const int* __restrict__ counts,
+                const int* __restrict__ valid, int NQB, int SIDX) {
     constexpr int CPT = HDT / 8;      // 16-byte chunks per row (also QK depth steps)
     constexpr int DPT = HDT / 8;      // dims per lane in PV
     constexpr int KCH = CPT / 4;      // K chunks per thread (16 threads per row quad)
@@ -112,10 +120,15 @@ attn_fwd_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
 #pragma unroll
     for (int t = 0; t < TQ; ++t) { m_run[t] = NEG_BIG; l_run[t] = 0.f; }
 
+    const int row_base = bh * NQB + blockIdx.x;
     const int ntiles = (SK + NK - 1) / NK;
+    const int count = SPARSE ? counts[row_base] : ntiles;
+    const int* listed = SPARSE ? idx + row_base * SIDX : nullptr;
     __syncthreads();
 
-    for (int kt = 0; kt < ntiles; ++kt) {
+    for (int s = 0; s < count; ++s) {
+        const int kt = SPARSE ? listed[s] : s;
+        const int live = SPARSE ? valid[kt] : imin(SK - kt * NK, NK);
         __syncthreads();                       // previous PV is done with Ks (P) and Vt
         load_v(kt);
         // K is loaded where it is consumed: holding it one tile ahead measured 6.7%
@@ -177,14 +190,13 @@ attn_fwd_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
         // softmax over the 64-key tile. Ks is dead after QK, so the barrier
         // before overwriting it with P sits right here.
         __syncthreads();
-        const int kpos = kt * NK + key0;
         float mt[TQ];
 #pragma unroll
         for (int t = 0; t < TQ; ++t) {
 #pragma unroll
             for (int c = 0; c < TK; ++c) {
                 accq[t][c] *= sm_scale;
-                if (kpos + c >= SK) accq[t][c] = NEG_BIG;
+                if (key0 + c >= live) accq[t][c] = NEG_BIG;
             }
             float m = accq[t][0];
 #pragma unroll
@@ -205,8 +217,8 @@ attn_fwd_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
             uint32_t ph[4];
 #pragma unroll
             for (int c = 0; c < TK; c += 2) {
-                float p0 = (kpos + c < SK) ? __builtin_amdgcn_exp2f((accq[t][c] - m) * LOG2E) * beta : 0.f;
-                float p1 = (kpos + c + 1 < SK) ? __builtin_amdgcn_exp2f((accq[t][c + 1] - m) * LOG2E) * beta : 0.f;
+                float p0 = (key0 + c < live) ? __builtin_amdgcn_exp2f((accq[t][c] - m) * LOG2E) * beta : 0.f;
+                float p1 = (key0 + c + 1 < live) ? __builtin_amdgcn_exp2f((accq[t][c + 1] - m) * LOG2E) * beta : 0.f;
                 ph[c / 2] = (__half_as_ushort(__float2half(p0))
                              | ((uint32_t)__half_as_ushort(__float2half(p1)) << 16));
                 ps += p0 + p1;
@@ -256,7 +268,7 @@ attn_fwd_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
     for (int t = 0; t < TQ; ++t) {
         const int gq = sq0 + row[t];
         if (gq >= SQ) continue;
-        const float rcp = 1.f / l_run[t];
+        const float rcp = l_run[t] > 0.f ? 1.f / l_run[t] : 0.f;
         __half hout[DPT];
 #pragma unroll
         for (int d = 0; d < DPT; ++d) hout[d] = __float2half(accp[t][d] * rcp);
@@ -276,10 +288,44 @@ extern "C" int gfx906_attn_fwd(const void* q, const void* k, const void* v, void
     const __half* vh = (const __half*)v;
     __half* oh = (__half*)out;
     hipStream_t st = (hipStream_t)stream;
+    const int nqb = SQ / NQ;
     if (D == 128) {
-        attn_fwd_kernel<128><<<grid, NT, 0, st>>>(qh, kh, vh, oh, SQ, SK, H, scale);
+        attn_fwd_kernel<128, false><<<grid, NT, 0, st>>>(qh, kh, vh, oh, SQ, SK, H, scale,
+                                                          nullptr, nullptr, nullptr, nqb, 0);
     } else if (D == 64) {
-        attn_fwd_kernel<64><<<grid, NT, 0, st>>>(qh, kh, vh, oh, SQ, SK, H, scale);
+        attn_fwd_kernel<64, false><<<grid, NT, 0, st>>>(qh, kh, vh, oh, SQ, SK, H, scale,
+                                                         nullptr, nullptr, nullptr, nqb, 0);
+    } else {
+        return -2;
+    }
+    hipError_t e = hipGetLastError();
+    return e == hipSuccess ? 0 : (int)e;
+}
+
+// Block-sparse variant: the caller supplies one kept-block list per (head,
+// 128-row query tile), already expanded from 128-key tiles to the 64-key
+// blocks this kernel walks. Consumed by Veda's gfx906 backend, which owns the
+// layout, the selection and the self-test; see veda_comfy/backends/hip_gfx906.py.
+extern "C" int gfx906_attn_sparse_fwd(const void* q, const void* k, const void* v, void* out,
+                                      const void* idx, const void* counts, const void* valid,
+                                      int B, int SQ, int SK, int H, int D, int NQB, int SIDX,
+                                      float scale, void* stream) {
+    if (SQ <= 0 || SK <= 0 || H <= 0 || B <= 0 || SIDX <= 0) return -2;
+    if (SQ % NQ || NQB != SQ / NQ) return -3;
+    const dim3 grid(NQB, B * H);
+    const __half* qh = (const __half*)q;
+    const __half* kh = (const __half*)k;
+    const __half* vh = (const __half*)v;
+    __half* oh = (__half*)out;
+    hipStream_t st = (hipStream_t)stream;
+    if (D == 128) {
+        attn_fwd_kernel<128, true><<<grid, NT, 0, st>>>(qh, kh, vh, oh, SQ, SK, H, scale,
+                                                         (const int*)idx, (const int*)counts,
+                                                         (const int*)valid, NQB, SIDX);
+    } else if (D == 64) {
+        attn_fwd_kernel<64, true><<<grid, NT, 0, st>>>(qh, kh, vh, oh, SQ, SK, H, scale,
+                                                        (const int*)idx, (const int*)counts,
+                                                        (const int*)valid, NQB, SIDX);
     } else {
         return -2;
     }
