@@ -19,14 +19,27 @@
 #include <hip/hip_bfloat16.h>
 #include <stdint.h>
 
+// Tile constants are overridable at compile time so tools/tile_sweep_hip.py can
+// build and time variants. Defaults are the shipped 128x128x64 tile; changing
+// them does not change this library unless -D is passed.
+#ifndef BK
 #define BK 64
-#ifndef GM
-#define GM 32
 #endif
+#ifndef GM
+#define GM 8
+#endif
+#ifndef NT
 #define NT 256
+#endif
+#ifndef TM
 #define TM 8
+#endif
+#ifndef TN
 #define TN 8
+#endif
+#ifndef LBPB
 #define LBPB 1
+#endif
 #define BM (TM * (NT / 16))
 #define BN (TN * 16)
 #define TSTRIDE 16
