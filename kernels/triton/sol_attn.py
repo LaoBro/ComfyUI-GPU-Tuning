@@ -128,16 +128,11 @@ def route(q, k, v, tau, scale, sink_blocks, sink_q, key_bias, topk_ratio, block_
         aug_count = torch.zeros((b, h, n), dtype=torch.int32, device=q.device)
     # Exact per-row scoring against block centroids is what removes the
     # 64-token seams; it does not require the expensive extra-token loop.
-    if exact_tail or token_aug:
-        # the kernel indexes both pooled tensors as [b, h, n, d]; vc is
-        # permuted below for the same reason
-        kc16 = kcc.permute(0, 2, 1, 3).contiguous().half()
-        vc32 = vc.permute(0, 2, 1, 3).contiguous()
-        exact_map = exact.to(torch.int8)
-    else:
-        kc16 = torch.empty((b, h, n, d), device=q.device, dtype=torch.float16)
-        vc32 = torch.empty((b, h, n, d), device=q.device, dtype=torch.float32)
-        exact_map = torch.empty((b, h, n, n), device=q.device, dtype=torch.int8)
+    kc16 = kcc.permute(0, 2, 1, 3).contiguous().half()
+    vc32 = vc.permute(0, 2, 1, 3).contiguous()
+    # Always materialize the routing map: the 128-token query-block merge
+    # rebuilds counts/packed from it even when the kernel skips the exact tail.
+    exact_map = exact.to(torch.int8)
 
     # Pack the routed blocks so the kernel loops over the ~10% it must attend
     # token-by-token instead of branching through every block in the sequence.
@@ -179,6 +174,59 @@ def route(q, k, v, tau, scale, sink_blocks, sink_q, key_bias, topk_ratio, block_
         "k_mean": k_mean.contiguous(), "vc": vc.contiguous(), "lengths": lengths,
         "log2s": log2s, "centroid": centroid, "kc": kc, "kb": kb,
     }
+
+
+def _merge_query_blocks(info, b, h, n, d):
+    """Fold pairs of 64-token query blocks into the kernel's 128-token blocks.
+
+    Key blocks stay at 64 tokens. The HIP kernel runs NQ=128 / NT=256, so four
+    warps cover two former query blocks; routing, pooled terms and the extra
+    token lists must all use that grid.
+    """
+    n2 = (n + 1) // 2
+    n_even = 2 * n2
+    dev = info["exact_map"].device
+
+    exact = info["exact_map"].bool()
+    if n_even > n:
+        exact = torch.cat([exact, torch.zeros((b, h, n_even - n, n), dtype=torch.bool, device=dev)], dim=2)
+    exact2 = exact.view(b, h, n2, 2, n).any(3)
+    flat = exact2.reshape(b * h * n2, n)
+    counts = flat.sum(1).to(torch.int32)
+    packed = torch.full((b * h * n2, n), -1, dtype=torch.int32, device=dev)
+    positions = flat.nonzero()
+    if positions.numel():
+        rows = positions[:, 0]
+        offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)[:-1]])
+        slots = torch.arange(rows.numel(), device=dev) - offsets[rows]
+        packed[rows, slots] = positions[:, 1].to(torch.int32)
+
+    # The two query blocks keep separate pooled terms: each half of the warps
+    # has its own running max/denominator, so a single merged LSE would double
+    # one half's contribution.
+    m, l, num = info["m_pool"], info["l_pool"], info["num_pool"]
+    if n_even > n:
+        m = torch.cat([m, torch.zeros((b, h, n_even - n), device=dev)], dim=2)
+        l = torch.cat([l, torch.zeros((b, h, n_even - n), device=dev)], dim=2)
+        num = torch.cat([num, torch.zeros((b, h, n_even - n, d), device=dev)], dim=2)
+    m2 = m.view(b, h, n2, 2).contiguous()
+    l2 = l.view(b, h, n2, 2).contiguous()
+    num2 = num.view(b, h, n2, 2, d).contiguous()
+
+    aug_idx, aug_count = info["aug_idx"], info["aug_count"]
+    aug_stride = aug_idx.shape[-1]
+    if n_even > n:
+        aug_idx = torch.cat([aug_idx, torch.zeros((b, h, n_even - n, aug_stride), dtype=torch.int32, device=dev)], dim=2)
+        aug_count = torch.cat([aug_count, torch.zeros((b, h, n_even - n), dtype=torch.int32, device=dev)], dim=2)
+    aug_idx2 = torch.cat([aug_idx[:, :, 0::2], aug_idx[:, :, 1::2]], dim=-1).contiguous()
+    aug_count2 = (aug_count[:, :, 0::2] + aug_count[:, :, 1::2]).contiguous()
+
+    out = dict(info)
+    out.update(nqb=n2, nkb=n, aug_stride=2 * aug_stride,
+               exact_map64=info["exact_map"].contiguous(),
+               counts=counts, packed=packed, m_pool=m2, l_pool=l2, num_pool=num2,
+               aug_idx=aug_idx2, aug_count=aug_count2)
+    return out
 
 
 @triton.jit
@@ -260,15 +308,19 @@ def sol_attn(q, k, v, tau=1.0, scale=None, sink_blocks=None, sink_q=None,
     qh, kh, vh = q.half(), k.half(), v.half()
     n = info["n"]
     out = None
-    if key_bias is None and d == 128:
+    # The 128-token query-block HIP kernel folds two routing maps and keeps
+    # each half's pooled term; that path is verified for exact-tail scoring.
+    # Plain pooled-tail calls stay on the original Triton kernel.
+    if key_bias is None and d == 128 and (exact_tail or token_aug):
         try:
             from ..hip import sol_attn as hip_sol
         except ImportError:
             from kernels.hip import sol_attn as hip_sol
         if hip_sol.available():
+            hinfo = _merge_query_blocks(info, b, h, n, d)
             k_centered = (k.float() - info["k_mean"]).half().contiguous()
-            out = hip_sol.attention_fwd(qh, k_centered, vh, info,
-                                        info["log2s"] / _LOG2E, tail, token_aug,
+            out = hip_sol.attention_fwd(qh, k_centered, vh, hinfo,
+                                        info["log2s"] / _LOG2E, tail,
                                         exact_tail or bool(token_aug))
     if out is None:
         out = torch.empty_like(qh)

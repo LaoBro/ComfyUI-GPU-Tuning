@@ -6,9 +6,9 @@
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 
-#define NQ 64
+#define NQ 128
 #define NK 64
-#define NT 128
+#define NT 256
 #define TQ 4
 #define TK 8
 #define LOG2E 1.4426950408889634f
@@ -32,8 +32,8 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
                 const float* __restrict__ pool_num, const float* __restrict__ lengths,
                 const int* __restrict__ aug_idx, const int* __restrict__ aug_counts,
                 const __half* __restrict__ kc_pool, const float* __restrict__ vc_pool,
-                const int8_t* __restrict__ exact_map,
-                int SQ, int SK, int H, int N, int AUG, int EXACT_TAIL, float sm_scale, int tail) {
+                const int8_t* __restrict__ exact_map64,
+                int SQ, int SK, int H, int N, int NQB, int AUG, int EXACT_TAIL, float sm_scale, int tail) {
     constexpr int CPT = HDT / 8;
     constexpr int DPT = HDT / 8;
     constexpr int KCH = CPT / 2;
@@ -66,7 +66,10 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
         }
     }
 
-    const int krow = threadIdx.x >> 1, kseg = threadIdx.x & 1;
+    // K has 64 rows x 2 half-segments: only the first 128 threads stage it.
+    const int ktid = threadIdx.x & 127;
+    const int krow = ktid >> 1, kseg = ktid & 1;
+    const bool kload = threadIdx.x < 128;
     const int vseg = threadIdx.x & (VSEG - 1);
     const int vw0 = threadIdx.x >> (VSEG == 16 ? 4 : 3);
     u4 kreg[KCH];
@@ -77,13 +80,15 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
         const int gr = imin(base + krow, SK - 1);
         const bool live = (base + krow < SK) && ((krow & 63) < (int)len);
         const __half* p = k + ((int64_t)(b * SK + gr) * H + h) * HDT + kseg * (KCH * 8);
-        if (live) {
-            const u4* src = (const u4*)p;
+        if (kload) {
+            if (live) {
+                const u4* src = (const u4*)p;
 #pragma unroll
-            for (int i = 0; i < KCH; ++i) kreg[i] = src[i];
-        } else {
+                for (int i = 0; i < KCH; ++i) kreg[i] = src[i];
+            } else {
 #pragma unroll
-            for (int i = 0; i < KCH; ++i) kreg[i] = make_uint4(0, 0, 0, 0);
+                for (int i = 0; i < KCH; ++i) kreg[i] = make_uint4(0, 0, 0, 0);
+            }
         }
     };
     auto load_v = [&](int block) {
@@ -117,8 +122,12 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
 #pragma unroll
     for (int t = 0; t < TQ; ++t) { m_run[t] = NEG_BIG; l_run[t] = 0.f; }
 
-    const int row_base = (bh * N + qb) * N;
-    const int count = counts[bh * N + qb];
+    // Four warps cover two former 64-token query blocks. Routing still belongs
+    // to each half, so mask scores against that half's exact map.
+    const int qb64 = 2 * qb + (warp >> 1);
+    const int8_t* routed = exact_map64 + (bh * N + qb64) * N;
+    const int row_base = (bh * NQB + qb) * N;
+    const int count = counts[bh * NQB + qb];
     __syncthreads();
 
     for (int s = 0; s < count; ++s) {
@@ -127,10 +136,12 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
         __syncthreads();
         load_v(block);
         load_k(block);
+        if (kload) {
 #pragma unroll
-        for (int i = 0; i < KCH; ++i) {
-            const int chunk = kseg * KCH + i;
-            *(u4*)(Ks + krow * HDT + ((chunk ^ (krow & 7)) * 8)) = kreg[i];
+            for (int i = 0; i < KCH; ++i) {
+                const int chunk = kseg * KCH + i;
+                *(u4*)(Ks + krow * HDT + ((chunk ^ (krow & 7)) * 8)) = kreg[i];
+            }
         }
         {
 #pragma unroll
@@ -184,7 +195,7 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
 #pragma unroll
             for (int c = 0; c < TK; ++c) {
                 accq[t][c] *= sm_scale;
-                if (key0 + c >= (int)len || kpos + c >= SK) accq[t][c] = NEG_BIG;
+                if (key0 + c >= (int)len || kpos + c >= SK || !routed[block]) accq[t][c] = NEG_BIG;
             }
             float m = accq[t][0];
 #pragma unroll
@@ -255,7 +266,7 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
     // Extra individually routed tokens: these sit outside the exact blocks and
     // break up the 64-token seams without paying for a whole routed block.
     if (AUG || EXACT_TAIL) {
-        const int pool_row = bh * N + qb;
+        const int pool_row = bh * NQB + qb;
         float st[TQ], tvreg[DPT];
         for (int s = 0; s < (AUG ? aug_counts[pool_row] : 0); ++s) {
             const int tok = aug_idx[pool_row * AUG + s];
@@ -298,7 +309,6 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
         // value is already sliced by j. Recomputing all 128 dims in every lane,
         // as the single-token loop above does, repeats the same dot 8x.
         float cvreg[DPT];
-        const int8_t* routed = exact_map + (bh * N + qb) * N;
         for (int blk = 0; blk < N; ++blk) {
             if (routed[blk]) continue;
             const int64_t coff = (int64_t)(bh * N + blk) * HDT;
@@ -341,7 +351,7 @@ sol_attn_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
     }
 
     if (tail && !AUG && !EXACT_TAIL) {
-        const int pool_row = bh * N + qb;
+        const int pool_row = (bh * NQB + qb) * 2 + (warp >> 1);
         const float pm = pool_m[pool_row];
         const float pl = pool_l[pool_row];
         const float* pn = pool_num + (int64_t)pool_row * HDT;
@@ -375,10 +385,11 @@ extern "C" int gfx906_sol_attn_fwd(const void* q, const void* k, const void* v, 
                                    const void* idx, const void* counts, const void* pool_m,
                                    const void* pool_l, const void* pool_num, const void* lengths,
                                    const void* aug_idx, const void* aug_counts,
-                                   const void* kc_pool, const void* vc_pool, const void* exact_map,
-                                   int B, int SQ, int SK, int H, int N, int D, int AUG,
+                                   const void* kc_pool, const void* vc_pool,
+                                   const void* exact_map64,
+                                   int B, int SQ, int SK, int H, int N, int NQB, int D, int AUG,
                                    int exact_tail, float scale, int tail, void* stream) {
-    if (SQ <= 0 || SK <= 0 || H <= 0 || B <= 0 || N <= 0) return -2;
+    if (SQ <= 0 || SK <= 0 || H <= 0 || B <= 0 || N <= 0 || NQB <= 0) return -2;
     const dim3 grid((SQ + NQ - 1) / NQ, B * H);
     hipStream_t st = (hipStream_t)stream;
     if (D == 128) {
@@ -387,14 +398,14 @@ extern "C" int gfx906_sol_attn_fwd(const void* q, const void* k, const void* v, 
             (const int*)idx, (const int*)counts, (const float*)pool_m, (const float*)pool_l,
             (const float*)pool_num, (const float*)lengths, (const int*)aug_idx,
             (const int*)aug_counts, (const __half*)kc_pool, (const float*)vc_pool,
-            (const int8_t*)exact_map, SQ, SK, H, N, AUG, exact_tail, scale, tail);
+            (const int8_t*)exact_map64, SQ, SK, H, N, NQB, AUG, exact_tail, scale, tail);
     } else if (D == 64) {
         sol_attn_kernel<64><<<grid, NT, 0, st>>>(
             (const __half*)q, (const __half*)k, (const __half*)v, (__half*)out,
             (const int*)idx, (const int*)counts, (const float*)pool_m, (const float*)pool_l,
             (const float*)pool_num, (const float*)lengths, (const int*)aug_idx,
             (const int*)aug_counts, (const __half*)kc_pool, (const float*)vc_pool,
-            (const int8_t*)exact_map, SQ, SK, H, N, AUG, exact_tail, scale, tail);
+            (const int8_t*)exact_map64, SQ, SK, H, N, NQB, AUG, exact_tail, scale, tail);
     } else {
         return -2;
     }

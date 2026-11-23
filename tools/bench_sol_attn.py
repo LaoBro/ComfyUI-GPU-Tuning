@@ -66,7 +66,8 @@ def main():
         v = torch.randn(1, t, h, 128, device="cuda", dtype=torch.float16)
         before = clock_ref()
         t_dense = timeit(lambda: hip_attention.attention_fwd(q, k, v))
-        t_sparse = timeit(lambda: sparse.sol_attn(q, k, v, tau=args.tau))
+        # The shipped patch always enables exact_tail, so time that path.
+        t_sparse = timeit(lambda: sparse.sol_attn(q, k, v, tau=args.tau, exact_tail=True))
         after = clock_ref()
         ref = 0.5 * (before + after)
         first_ref = before if first_ref is None else first_ref
