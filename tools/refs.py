@@ -79,6 +79,18 @@ def int8_reference(x, weight, scale):
     return (x @ weight.to(torch.float32).T) * scale.reshape(1, -1)
 
 
+def int8_reference_rowwise(x8, w8, row_scale, col_scale, rows=64, cols=64):
+    """The gfx906 HIP int8 GEMM contract, in torch, for a leading tile only.
+
+    out[m][n] = (sum_k x8[m][k] * w8[n][k]) * row_scale[m] * col_scale[n].
+    Only the top-left rows x cols are formed: the tile sweeps compare that
+    same slice, and at H3 M/N a full [M,N] fp32 reference would be gigabytes.
+    """
+    a = x8[:rows].to(torch.float32)
+    b = w8[:cols].to(torch.float32).T
+    return (a @ b) * row_scale[:rows].reshape(-1, 1) * col_scale[:cols].reshape(1, -1)
+
+
 def w4a8_weight(qdata, s_rel, s_channel, group_size, codebook=None):
     """Decode packed nibbles the way the kernel does.
 

@@ -8,7 +8,9 @@ shipped names (libgfx906_attn.so); Windows uses gfx906_attn.dll.
 On Linux the HIP toolchain lives in the ComfyUI venv (torch's ROCm wheel), not
 in a system ROCm install, so the SDK is staged into a temp dir where clang
 expects it. Windows resolves the SDK through HIP_PATH instead. Re-running is
-cheap: an up-to-date library is left alone unless --force is given.
+cheap: an up-to-date library is left alone unless --force is given. The check
+compares source mtime only, so after changing EXTRA_CFLAGS rebuild with --force
+(tools/port_arch.py build already forces).
 """
 
 import argparse
@@ -31,6 +33,10 @@ TARGETS = [("hip_attn.cu", "attn"), ("hip_attn_i8.cu", "attn_i8"),
            ("int8_gemm.cu", "int8"),
            ("rotate.cu", "rotate"), ("w4a16.cu", "w4a16"),
            ("fp16_gemm.cu", "fp16")]
+# Per-arch build defines. The shipped kernels still hardcode 64-lane waves;
+# WAVE=32 is inert until a ported .cu starts reading it, but the plumbing lets
+# a gfx1030 build carry wave-32 variants. gfx906 and other targets get nothing.
+EXTRA_CFLAGS = {"gfx1030": ["-DWAVE=32"]}
 STAGE = os.path.join(tempfile.gettempdir(), "hip_rocm")
 EXPORT_RE = re.compile(r'extern\s+"C"\s+int\s+(\w+)\s*\(')
 
@@ -99,6 +105,7 @@ def build(arch="gfx906", force=False):
                 print(f"up to date: {out}")
                 continue
             cmd = [hipcc, "-O3", "-std=c++17", f"--offload-arch={arch}"]
+            cmd += EXTRA_CFLAGS.get(arch, [])
             if rocm:
                 cmd.append(f"--rocm-path={rocm}")
             cmd.append("-shared")
