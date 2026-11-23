@@ -28,6 +28,42 @@ def _pad_pool(x, n, lengths, reduce_sum):
     return pooled if reduce_sum else pooled / lengths.view(1, n, 1, 1)
 
 
+@triton.jit
+def _pool_qkv_kernel(Q, K, V, LEN, OQ, OK, OV,
+                     T: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
+                     BLOCK: tl.constexpr):
+    """Centroid(Q), mean(K) and sum(V) in one pass over the live block rows.
+
+    Reading fp16 Q/K/V directly avoids materializing three [B,T,H,D] fp32
+    copies that _pad_pool would need; at H3 shapes that is ~12 ms per call.
+    """
+    nblk = tl.program_id(0)
+    h = tl.program_id(1)
+    rows = nblk * BLOCK + tl.arange(0, BLOCK)
+    cols = tl.arange(0, D)
+    length = tl.load(LEN + nblk)
+    valid = (tl.arange(0, BLOCK) < length)[:, None]
+    off = (rows[:, None] * H + h) * D + cols[None, :]
+    mask = (rows[:, None] < T) & valid
+    qv = tl.load(Q + off, mask=mask, other=0.).to(tl.float32)
+    kv = tl.load(K + off, mask=mask, other=0.).to(tl.float32)
+    vv = tl.load(V + off, mask=mask, other=0.).to(tl.float32)
+    ooff = (nblk * H + h) * D + cols
+    tl.store(OQ + ooff, tl.sum(qv, 0) / length)
+    tl.store(OK + ooff, tl.sum(kv, 0) / length)
+    tl.store(OV + ooff, tl.sum(vv, 0))
+
+
+def _pool_qkv(q, k, v, n, lengths):
+    b, t, h, d = q.shape
+    centroid = torch.empty((b, n, h, d), device=q.device, dtype=torch.float32)
+    kc = torch.empty_like(centroid)
+    vc = torch.empty_like(centroid)
+    _pool_qkv_kernel[(n, h)](q, k, v, lengths, centroid, kc, vc,
+                             T=t, H=h, D=d, BLOCK=BLOCK, num_warps=4)
+    return centroid, kc, vc
+
+
 def _key_bias(bias, batch, t, device):
     if bias.device != device:
         raise ValueError("sol_attn: key_bias must be on the query device")
@@ -50,8 +86,6 @@ def route(q, k, v, tau, scale, sink_blocks, sink_q, key_bias, topk_ratio, block_
     if scale is None or scale <= 0:
         scale = d ** -0.5
     log2s = scale * _LOG2E
-    fq, fk, fv = q.float(), k.float(), v.float()
-
     if block_len is None:
         lengths = torch.full((n,), float(BLOCK), device=q.device, dtype=torch.float32)
     else:
@@ -61,12 +95,20 @@ def route(q, k, v, tau, scale, sink_blocks, sink_q, key_bias, topk_ratio, block_
         lengths = lengths.clone()
         lengths[-1] = lengths[-1].clamp(max=tail_len)
 
-    kc = _pad_pool(fk, n, lengths, False)
-    vc = _pad_pool(fv, n, lengths, True)
+    # token_aug needs the full fp32 K rows for centroid-vs-token scoring; the
+    # common path (extra_tokens=0) only needs block statistics, so pool Q/K/V
+    # in one kernel straight from fp16 instead of materializing three fp32
+    # [B,T,H,D] copies and reducing them separately.
+    if token_aug:
+        fq, fk, fv = q.float(), k.float(), v.float()
+        kc = _pad_pool(fk, n, lengths, False)
+        vc = _pad_pool(fv, n, lengths, True)
+        centroid = _pad_pool(fq, n, lengths, False)
+    else:
+        centroid, kc, vc = _pool_qkv(q, k, v, n, lengths)
     k_mean = kc.mean(1, keepdim=True)
     kcc = kc - k_mean
     kc_var = kcc.pow(2).mean(1)
-    centroid = _pad_pool(fq, n, lengths, False)
 
     # column mean of qh @ kch^T is exactly centroid @ kcc^T; do not build [B,H,T,N]
     qm = centroid.permute(0, 2, 1, 3)
