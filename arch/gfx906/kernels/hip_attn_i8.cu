@@ -69,7 +69,7 @@ __device__ __forceinline__ int imin(int a, int b) { return a < b ? a : b; }
 // batch of pitch1 rows; the cache keeps K and V stacked, so its K plane is not
 // batch-contiguous) followed by the current step (k2, [B, ST, H, D]). That
 // avoids copying the prefix K into a scratch buffer on every block.
-template <int HDT, int TQ, bool VKEY>
+template <int HDT, int TQ, bool VKEY, bool SPARSE>
 __global__ void __launch_bounds__(NT, TQ == 2 ? 2 : 1)
 attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
                const int8_t* __restrict__ k1, const float* __restrict__ ks1,
@@ -78,7 +78,9 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
                const float* __restrict__ vk2,
                const int32_t* __restrict__ vq, const float* __restrict__ vs,
                __half* __restrict__ out,
-               int SQ, int SP, int ST, int SKP, int H, int HKV, int unrotate, float sm_scale) {
+               int SQ, int SP, int ST, int SKP, int H, int HKV, int unrotate, float sm_scale,
+               const int* __restrict__ idx, const int* __restrict__ counts,
+               const int* __restrict__ valid, int NQB, int SIDX) {
     constexpr int NQ = 32 * TQ;        // Q rows per block (4 warps x 8 x TQ)
     constexpr int CPT = HDT / 16;      // 16-byte chunks per row
     constexpr int DPT = HDT / 8;       // dims per lane in PV
@@ -86,7 +88,12 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
     constexpr int TPR = 8 / TQ;        // threads per Q row
     constexpr int QCH = CPT / TPR;     // Q chunks per thread
     constexpr int NQCH = NK / 16;      // 16-key PV steps per tile
-    constexpr int LDS_D = HDT == 128 ? DPT / 4 : 0;
+    // The dense path parks a quarter of the fp32 output accumulators in LDS as
+    // fp16 so d128 fits two blocks/CU. The sparse path is pinned at one block
+    // per CU, so keep every accumulator in registers: a long H3 sequence sums
+    // enough softmax numerators to overflow fp16 there (the affected dims were
+    // exactly the LDS-resident quarter, 96-127).
+    constexpr int LDS_D = (HDT == 128 && !SPARSE) ? DPT / 4 : 0;
     constexpr int KB = NQ > HDT ? NQ : HDT;   // K tile (NK x HDT) or P tile (NQ x NK)
     const int SK = SP + ST;
 
@@ -182,14 +189,22 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
     for (int t = 0; t < TQ; ++t) { m_run[t] = NEG_BIG; l_run[t] = 0.f; }
 
     const int ntiles = (SK + NK - 1) / NK;
+    const int row_base = bh * NQB + blockIdx.x;
+    const int count = SPARSE ? counts[row_base] : ntiles;
+    const int* listed = SPARSE ? idx + row_base * SIDX : nullptr;
     __syncthreads();
 
-    for (int kt = 0; kt < ntiles; ++kt) {
+    for (int s = 0; s < count; ++s) {
+        const int kt = SPARSE ? listed[s] : s;
+        const int live = SPARSE ? valid[kt] : imin(SK - kt * NK, NK);
         __syncthreads();
         load_v(kt);
         if (threadIdx.x < NK) {
-            const int key = imin(kt * NK + threadIdx.x, SK - 1);
-            if (key < SP) {
+            const int key = kt * NK + threadIdx.x;
+            if (key >= SK) {
+                Sk[threadIdx.x] = 0.f;
+                if (VKEY) Svk[threadIdx.x] = 0.f;
+            } else if (key < SP) {
                 const int64_t si = (int64_t)b * pitch1 + key * HKV + hk;
                 Sk[threadIdx.x] = ks1[si];
                 if (VKEY) Svk[threadIdx.x] = vk1[si];
@@ -249,7 +264,8 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
             float m = NEG_BIG;
 #pragma unroll
             for (int c = 0; c < TK; ++c) {
-                scv[c] = (kpos + c < SK) ? (float)accq[t][c] * qsr[t] * ksc[c] : NEG_BIG;
+                const bool keep = SPARSE ? (key0 + c < live) : (kpos + c < SK);
+                scv[c] = keep ? (float)accq[t][c] * qsr[t] * ksc[c] : NEG_BIG;
                 m = __builtin_fmaxf(m, scv[c]);
             }
             m = wave_max3(m);
@@ -259,8 +275,10 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
             m_run[t] = m_new;
             float pv[TK];
 #pragma unroll
-            for (int c = 0; c < TK; ++c)
-                pv[c] = (kpos + c < SK) ? __builtin_amdgcn_exp2f((scv[c] - m) * LOG2E) * beta : 0.f;
+            for (int c = 0; c < TK; ++c) {
+                const bool keep = SPARSE ? (key0 + c < live) : (kpos + c < SK);
+                pv[c] = keep ? __builtin_amdgcn_exp2f((scv[c] - m) * LOG2E) * beta : 0.f;
+            }
             // P scale: beta bounds p; with per-key V scales it is the row max
             // of p*v instead, which needs one extra wave reduction.
             float invp, sp;
@@ -452,11 +470,12 @@ extern "C" int gfx906_attn_i8_fwd(const void* q, const void* qs,
     hipStream_t st = (hipStream_t)stream;
     const bool vkey = vk1 != nullptr;
 #define LAUNCH(HD, TQ_, VK)                                                             \
-    attn_i8_kernel<HD, TQ_, VK><<<grid, NT, 0, st>>>(                                   \
+    attn_i8_kernel<HD, TQ_, VK, false><<<grid, NT, 0, st>>>(                            \
         (const int8_t*)q, (const float*)qs, (const int8_t*)k1, (const float*)ks1,       \
         (const float*)vk1, pitch1, (const int8_t*)k2, (const float*)ks2,                \
         (const float*)vk2, (const int32_t*)vq, (const float*)vs, (__half*)out,          \
-        SQ, SP, ST, SKP, H, HKV, unrotate, scale)
+        SQ, SP, ST, SKP, H, HKV, unrotate, scale,                                       \
+        nullptr, nullptr, nullptr, 0, 0)
     if (D == 128) {
         if (tq == 2) { vkey ? LAUNCH(128, 2, true) : LAUNCH(128, 2, false); }
         else { vkey ? LAUNCH(128, 4, true) : LAUNCH(128, 4, false); }
@@ -467,6 +486,40 @@ extern "C" int gfx906_attn_i8_fwd(const void* q, const void* qs,
         return -2;
     }
 #undef LAUNCH
+    hipError_t e = hipGetLastError();
+    return e == hipSuccess ? 0 : (int)e;
+}
+
+// Block-sparse int8 entry. The kept-block lists are exactly the ones the fp16
+// sparse kernel takes: one per (head, 128-row query tile), holding 64-key block
+// ids with a prefix-valid count each. TQ is pinned to 4 so one block owns one
+// 128-row Veda query tile and can use that tile's list directly.
+extern "C" int gfx906_attn_i8_sparse_fwd(
+    const void* q, const void* qs, const void* k, const void* ks,
+    const void* vq, const void* vs, void* out,
+    const void* idx, const void* counts, const void* valid,
+    int B, int SQ, int SK, int SKP, int H, int D, int NQB, int SIDX,
+    float scale, void* stream) {
+    if (B <= 0 || SQ <= 0 || SK <= 0 || H <= 0 || SIDX <= 0) return -2;
+    if (SQ != NQB * 128) return -3;
+    if (SKP < ((SK + NK - 1) / NK) * NK || SKP % NK) return -4;
+    const dim3 grid(NQB, B * H);
+    hipStream_t st = (hipStream_t)stream;
+#define LAUNCH_SPARSE(HD)                                                              \
+    attn_i8_kernel<HD, 4, false, true><<<grid, NT, 0, st>>>(                           \
+        (const int8_t*)q, (const float*)qs, nullptr, nullptr, nullptr, 0,              \
+        (const int8_t*)k, (const float*)ks, nullptr,                                   \
+        (const int32_t*)vq, (const float*)vs, (__half*)out,                            \
+        SQ, 0, SK, SKP, H, H, 0, scale,                                                \
+        (const int*)idx, (const int*)counts, (const int*)valid, NQB, SIDX)
+    if (D == 128) {
+        LAUNCH_SPARSE(128);
+    } else if (D == 64) {
+        LAUNCH_SPARSE(64);
+    } else {
+        return -2;
+    }
+#undef LAUNCH_SPARSE
     hipError_t e = hipGetLastError();
     return e == hipSuccess ? 0 : (int)e;
 }

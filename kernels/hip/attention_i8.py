@@ -36,6 +36,10 @@ def _load():
     lib.gfx906_attn_i8_fwd.restype = ctypes.c_int
     lib.gfx906_attn_i8_fwd.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_longlong] + [
         ctypes.c_void_p] * 6 + [ctypes.c_int] * 10 + [ctypes.c_float, ctypes.c_void_p]
+    lib.gfx906_attn_i8_sparse_fwd.restype = ctypes.c_int
+    lib.gfx906_attn_i8_sparse_fwd.argtypes = (
+        [ctypes.c_void_p] * 10 + [ctypes.c_int] * 8
+        + [ctypes.c_float, ctypes.c_void_p])
     _LIB = lib
     q = runtime.load("attn_quant", "the int8 prefix cache path")
     if q is not None:
@@ -206,6 +210,47 @@ def attention(q, k, v, softmax_scale=None, rotate=0, out_dtype=None):
     vq, vs = quantize_v(v)
     out = attention_fwd(q8, qs, k8, ks, vq, vs, softmax_scale)
     return out if out_dtype in (None, torch.float16) else out.to(out_dtype)
+
+
+def attention_fwd_sparse(q8, qs, k8, ks, vq, vs, idx, counts, valid,
+                         sq, sk, skp, h, d, nqb, sidx, softmax_scale=None):
+    """Quantized inputs + Veda kept blocks -> fp16 [B, SQ, H, D]."""
+    if _load() is None:
+        raise RuntimeError("gfx906 INT8 attention kernel is not available")
+    out = torch.empty((q8.shape[0], sq, h, d), dtype=torch.float16,
+                      device=q8.device)
+    scale = d ** -0.5 if softmax_scale is None or softmax_scale <= 0 else softmax_scale
+    rc = _LIB.gfx906_attn_i8_sparse_fwd(
+        q8.data_ptr(), qs.data_ptr(), k8.data_ptr(), ks.data_ptr(),
+        vq.data_ptr(), vs.data_ptr(), out.data_ptr(),
+        idx.data_ptr(), counts.data_ptr(), valid.data_ptr(),
+        q8.shape[0], sq, sk, skp, h, d, nqb, sidx,
+        ctypes.c_float(float(scale)),
+        ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    if rc != 0:
+        raise RuntimeError(f"gfx906 INT8 sparse attention launch failed ({rc})")
+    return out
+
+
+def attention_sparse(q, k, v, idx, counts, valid, *, rotate=128,
+                     softmax_scale=None):
+    """fp16 [B,S,H,D] + Veda kept blocks -> fp16 [B,S,H,D], int8 QK/PV.
+
+    K is centred per (batch, head) before quantizing: softmax is invariant to a
+    shared key offset, and leaving it in eats the int8 range (the same fix the
+    dense path uses). idx/counts/valid follow hip_gfx906.attend's convention:
+    [H, NQB, SIDX] 64-key block ids, [H, NQB] counts, and a prefix-valid count
+    per 64-key block.
+    """
+    b, sk, h, d = q.shape
+    k = k - k.float().mean(dim=1, keepdim=True).to(k.dtype)
+    q8, qs = quantize_qk(q, rotate)
+    k8, ks = quantize_qk(k, rotate)
+    vq, vs = quantize_v(v)
+    return attention_fwd_sparse(q8, qs, k8, ks, vq, vs, idx, counts, valid,
+                                sk, sk, vq.shape[2] * 4, h, d,
+                                counts.shape[-1], idx.shape[-1],
+                                softmax_scale)
 
 
 def cache_attention(q, k, v, prefix_kv8, prefix_scale, softmax_scale=None, tq=2):
