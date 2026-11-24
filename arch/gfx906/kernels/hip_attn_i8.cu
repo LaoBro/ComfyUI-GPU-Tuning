@@ -88,12 +88,12 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
     constexpr int TPR = 8 / TQ;        // threads per Q row
     constexpr int QCH = CPT / TPR;     // Q chunks per thread
     constexpr int NQCH = NK / 16;      // 16-key PV steps per tile
-    // The dense path parks a quarter of the fp32 output accumulators in LDS as
-    // fp16 so d128 fits two blocks/CU. The sparse path is pinned at one block
-    // per CU, so keep every accumulator in registers: a long H3 sequence sums
-    // enough softmax numerators to overflow fp16 there (the affected dims were
-    // exactly the LDS-resident quarter, 96-127).
-    constexpr int LDS_D = (HDT == 128 && !SPARSE) ? DPT / 4 : 0;
+    // Dense and very sparse d128 park a quarter of the output accumulators in
+    // fp16 LDS. The sparse TQ2 path normalizes that slice every tile so long
+    // sequences cannot overflow it; the register slice stays unnormalized.
+    constexpr bool NORM_LDS = SPARSE && TQ == 2 && HDT == 128;
+    constexpr int QBLOCKS = NORM_LDS ? 2 : 1;
+    constexpr int LDS_D = (HDT == 128 && (!SPARSE || NORM_LDS)) ? DPT / 4 : 0;
     constexpr int KB = NQ > HDT ? NQ : HDT;   // K tile (NK x HDT) or P tile (NQ x NK)
     const int SK = SP + ST;
 
@@ -185,11 +185,12 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
         for (int d = 0; d < DPT - LDS_D; ++d) accp[t][d] = 0.f;
     }
     float m_run[TQ], l_run[TQ];
+    float norm_scale[TQ], tile_inv[TQ];
 #pragma unroll
     for (int t = 0; t < TQ; ++t) { m_run[t] = NEG_BIG; l_run[t] = 0.f; }
 
     const int ntiles = (SK + NK - 1) / NK;
-    const int row_base = bh * NQB + blockIdx.x;
+    const int row_base = bh * NQB + blockIdx.x / QBLOCKS;
     const int count = SPARSE ? counts[row_base] : ntiles;
     const int* listed = SPARSE ? idx + row_base * SIDX : nullptr;
     __syncthreads();
@@ -269,10 +270,18 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
                 m = __builtin_fmaxf(m, scv[c]);
             }
             m = wave_max3(m);
-            const float m_new = __builtin_fmaxf(m_run[t], m);
-            const float a = __builtin_amdgcn_exp2f((m_run[t] - m_new) * LOG2E);
-            const float beta = __builtin_amdgcn_exp2f((m - m_new) * LOG2E);
-            m_run[t] = m_new;
+            // Most tiles do not raise the running max, so a is exactly one and
+            // the output accumulators do not need a rescale.
+            const bool new_max = m > m_run[t];
+            float a, beta;
+            if (new_max) {
+                a = __builtin_amdgcn_exp2f((m_run[t] - m) * LOG2E);
+                beta = 1.f;
+                m_run[t] = m;
+            } else {
+                a = 1.f;
+                beta = __builtin_amdgcn_exp2f((m - m_run[t]) * LOG2E);
+            }
             float pv[TK];
 #pragma unroll
             for (int c = 0; c < TK; ++c) {
@@ -290,7 +299,7 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
                 invp = mx > 0.f ? 255.f * __builtin_amdgcn_rcpf(mx) : 0.f;
                 sp = mx * (1.f / 255.f);
             } else {
-                invp = (beta > 1e-30f) ? 255.f / beta : 0.f;
+                invp = (beta > 1e-30f) ? 255.f * __builtin_amdgcn_rcpf(beta) : 0.f;
                 sp = beta * (1.f / 255.f);
             }
             float ps = 0.f;
@@ -306,16 +315,27 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
                 ph[c / 4] |= (uint32_t)q0 << (8 * (c % 4));
             }
             ps = wave_sum3(ps);
-            l_run[t] = l_run[t] * a + ps;
+            const float old_l = l_run[t];
+            l_run[t] = old_l * a + ps;
+            if constexpr (NORM_LDS) {
+                tile_inv[t] = l_run[t] > 0.f ? __builtin_amdgcn_rcpf(l_run[t]) : 0.f;
+                norm_scale[t] = old_l * a * tile_inv[t];
+            }
             pscale[t] = sp;
             corr[t] = 128 * wave_sumi3(pq);
+            if (new_max) {
 #pragma unroll
-            for (int d = 0; d < DPT - LDS_D; ++d) accp[t][d] *= a;
+                for (int d = 0; d < DPT - LDS_D; ++d) accp[t][d] *= a;
+            }
             if constexpr (LDS_D > 0) {
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const int ai = row[t] * (HDT / 4) + 4 * j + k;
-                    Acl[ai] = __float2half(__half2float(Acl[ai]) * a);
+                    if constexpr (NORM_LDS) {
+                        Acl[ai] = __float2half(__half2float(Acl[ai]) * norm_scale[t]);
+                    } else if (new_max) {
+                        Acl[ai] = __float2half(__half2float(Acl[ai]) * a);
+                    }
                 }
             }
             const int seg = j >> 1;
@@ -364,7 +384,10 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
                 if (VKEY) {
 #pragma unroll
                     for (int k = 0; k < 4; ++k) {
-                        const float add = pa * (float)(acci[t][4 * i + k] - cf);
+                        float add = pa * (float)(acci[t][4 * i + k] - cf);
+                        if constexpr (NORM_LDS) {
+                            if (in_lds) add *= tile_inv[t];
+                        }
                         if (in_lds) {
                             const int ai = row[t] * (HDT / 4) + 4 * j + k;
                             Acl[ai] = __float2half(__half2float(Acl[ai]) + add);
@@ -375,7 +398,10 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
                     const float* vf = (const float*)&vw;
 #pragma unroll
                     for (int k = 0; k < 4; ++k) {
-                        const float add = pa * vf[k] * (float)(acci[t][4 * i + k] - cf);
+                        float add = pa * vf[k] * (float)(acci[t][4 * i + k] - cf);
+                        if constexpr (NORM_LDS) {
+                            if (in_lds) add *= tile_inv[t];
+                        }
                         if (in_lds) {
                             const int ai = row[t] * (HDT / 4) + 4 * j + k;
                             Acl[ai] = __float2half(__half2float(Acl[ai]) + add);
@@ -391,14 +417,16 @@ attn_i8_kernel(const int8_t* __restrict__ q, const float* __restrict__ qs,
     for (int t = 0; t < TQ; ++t) {
         const int gq = sq0 + row[t];
         if (gq >= SQ) continue;
-        const float rcp = 1.f / l_run[t];
+        const float rcp = l_run[t] > 0.f ? 1.f / l_run[t] : 0.f;
         float o[DPT / 4][4];
 #pragma unroll
         for (int i = 0; i < DPT / 4; ++i)
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int ai = row[t] * (HDT / 4) + 4 * j + k;
-                o[i][k] = (LDS_D > 0 && i == DPT / 4 - 1 ? __half2float(Acl[ai]) : accp[t][4 * i + k]) * rcp;
+                const bool in_lds = LDS_D > 0 && i == DPT / 4 - 1;
+                const float value = in_lds ? __half2float(Acl[ai]) : accp[t][4 * i + k];
+                o[i][k] = NORM_LDS && in_lds ? value : value * rcp;
             }
         if (unrotate) {
             // the cache stores V in the H64 basis, so the result comes back rotated;
@@ -492,8 +520,8 @@ extern "C" int gfx906_attn_i8_fwd(const void* q, const void* qs,
 
 // Block-sparse int8 entry. The kept-block lists are exactly the ones the fp16
 // sparse kernel takes: one per (head, 128-row query tile), holding 64-key block
-// ids with a prefix-valid count each. TQ is pinned to 4 so one block owns one
-// 128-row Veda query tile and can use that tile's list directly.
+// ids with a prefix-valid count each. Very narrow d128 lists use two 64-row CTAs
+// per query tile for occupancy; wider lists keep one 128-row CTA.
 extern "C" int gfx906_attn_i8_sparse_fwd(
     const void* q, const void* qs, const void* k, const void* ks,
     const void* vq, const void* vs, void* out,
@@ -503,19 +531,21 @@ extern "C" int gfx906_attn_i8_sparse_fwd(
     if (B <= 0 || SQ <= 0 || SK <= 0 || H <= 0 || SIDX <= 0) return -2;
     if (SQ != NQB * 128) return -3;
     if (SKP < ((SK + NK - 1) / NK) * NK || SKP % NK) return -4;
-    const dim3 grid(NQB, B * H);
+    const bool split = D == 128 && SIDX <= 16;
+    const dim3 grid(NQB * (split ? 2 : 1), B * H);
     hipStream_t st = (hipStream_t)stream;
-#define LAUNCH_SPARSE(HD)                                                              \
-    attn_i8_kernel<HD, 4, false, true><<<grid, NT, 0, st>>>(                           \
+#define LAUNCH_SPARSE(HD, TQ_)                                                         \
+    attn_i8_kernel<HD, TQ_, false, true><<<grid, NT, 0, st>>>(                        \
         (const int8_t*)q, (const float*)qs, nullptr, nullptr, nullptr, 0,              \
         (const int8_t*)k, (const float*)ks, nullptr,                                   \
         (const int32_t*)vq, (const float*)vs, (__half*)out,                            \
         SQ, 0, SK, SKP, H, H, 0, scale,                                                \
         (const int*)idx, (const int*)counts, (const int*)valid, NQB, SIDX)
     if (D == 128) {
-        LAUNCH_SPARSE(128);
+        if (split) LAUNCH_SPARSE(128, 2);
+        else LAUNCH_SPARSE(128, 4);
     } else if (D == 64) {
-        LAUNCH_SPARSE(64);
+        LAUNCH_SPARSE(64, 4);
     } else {
         return -2;
     }

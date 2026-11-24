@@ -7,17 +7,19 @@
 // attention output comes back in that basis, so it is rotated once more on the
 // way out (H is symmetric and orthogonal, so the same transform undoes it).
 //
-// Three passes, each one read + one write instead of the 5-6 torch kernels a
-// per-row quantize costs:
-//   gfx906_rot_quant     rows -> int8 rows + per-row scale
-//   gfx906_rot_pack_v    four keys -> one packed int32 word per dim, from two
-//                        sources (cached prefix + current step), so a prefix
-//                        length that is not a multiple of four needs no padding
+// These passes avoid the intermediate tensors of the equivalent torch path:
+//   gfx906_rot_quant          rows -> H64 int8 rows + per-row scale
+//   gfx906_center_rot_quant   centred K -> H64 int8 rows + per-row scale
+//   gfx906_quant_pack_v       fp16/fp32 V -> packed int8 quads + per-dim scale
+//   gfx906_rot_pack_v         four keys -> one packed int32 word per dim, from two
+//                             sources (cached prefix + current step), so a prefix
+//                             length not divisible by four needs no padding
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 
 #define G 64
+#define BK 64
 #define INV8 0.125f
 
 // 256-thread blocks: four 64-lane rows per block for the row kernels, four key
@@ -50,18 +52,30 @@ __device__ __forceinline__ float wave_max(float m) {
     return __builtin_fmaxf(m, __shfl_xor(m, 32, 64));
 }
 
-template <typename T>
+template <typename T, bool CENTER>
 __global__ void __launch_bounds__(NTQ, 4)
 rot_quant_kernel(const T* __restrict__ x, int8_t* __restrict__ out,
-                 float* __restrict__ scale, int rows, int D, int ng) {
+                 float* __restrict__ scale, const float* __restrict__ mean,
+                 int rows, int S, int H, int D, int ng) {
     // the butterfly is a width-64 shuffle, so a row is one sub-wave
     const int lane = threadIdx.x & 63;
     const int64_t row = (int64_t)blockIdx.x * RPB + (threadIdx.x >> 6);
     if (row >= rows) return;
+    const int b = row / (S * H);
+    const int h = row % H;
     float v[4];
     const T* p = x + row * D + lane;
 #pragma unroll
-    for (int g = 0; g < 4; ++g) v[g] = g < ng ? (float)p[g * G] : 0.f;
+    for (int g = 0; g < 4; ++g) {
+        v[g] = g < ng ? (float)p[g * G] : 0.f;
+        if constexpr (CENTER) {
+            if (g < ng) {
+                const float m = (float)(T)mean[((int64_t)b * H + h) * D + g * G + lane];
+                const float centered = v[g] - m;
+                v[g] = (float)(T)centered;
+            }
+        }
+    }
 #pragma unroll
     for (int g = 0; g < 4; ++g) v[g] = bf3(v[g]);
     float m = 0.f;
@@ -74,6 +88,61 @@ rot_quant_kernel(const T* __restrict__ x, int8_t* __restrict__ out,
     for (int g = 0; g < 4; ++g)
         if (g < ng) out[row * D + g * G + lane] = (int8_t)__builtin_rintf(v[g] * r);
     if (lane == 0) scale[row] = s;
+}
+
+
+__global__ void __launch_bounds__(NTQ, 1)
+check_finite_kernel(const __half* __restrict__ q, const __half* __restrict__ k,
+                    const __half* __restrict__ v, int64_t n, int* __restrict__ flag) {
+    for (int64_t i = (int64_t)blockIdx.x * NTQ + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * NTQ) {
+        const __half x = q[i], y = k[i], z = v[i];
+        if (__hisnan(x) || __hisinf(x) || __hisnan(y) || __hisinf(y)
+                || __hisnan(z) || __hisinf(z)) atomicOr(flag, 1);
+    }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(NTQ, 1)
+quant_pack_v_kernel(const T* __restrict__ v, int32_t* __restrict__ out,
+                    float* __restrict__ scale, int SK, int H, int D, int SKP) {
+    const int bh = blockIdx.x;
+    const int b = bh / H, h = bh - b * H;
+    const int parts = NTQ / D;
+    const int d = threadIdx.x % D, part = threadIdx.x / D;
+    __shared__ float partial[NTQ];
+    __shared__ float inv[4 * G];
+    const T* base = v + ((int64_t)b * SK * H + h) * D;
+    float m = 0.f;
+    for (int t = part; t < SK; t += parts) {
+        m = __builtin_fmaxf(m, __builtin_fabsf((float)base[(int64_t)t * H * D + d]));
+    }
+    partial[threadIdx.x] = m;
+    __syncthreads();
+    if (part == 0) {
+        m = 0.f;
+#pragma unroll
+        for (int p = 0; p < parts; ++p) m = __builtin_fmaxf(m, partial[p * D + d]);
+        const float s = __builtin_fmaxf(m * (1.f / 127.f), 1e-8f);
+        scale[((int64_t)b * H + h) * D + d] = s;
+        inv[d] = 1.f / s;
+    }
+    __syncthreads();
+    const int quads = SKP / 4;
+    for (int q = part; q < quads; q += parts) {
+        uint32_t word = 0;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int t = 4 * q + r;
+            if (t < SK) {
+                const float x = (float)base[(int64_t)t * H * D + d] * inv[d];
+                int iq = (int)__builtin_rintf(x);
+                iq = iq < -127 ? -127 : (iq > 127 ? 127 : iq);
+                word |= (uint32_t)(uint8_t)(int8_t)iq << (8 * r);
+            }
+        }
+        out[(((int64_t)b * H + h) * quads + q) * D + d] = (int32_t)word;
+    }
 }
 
 
@@ -124,11 +193,59 @@ extern "C" int gfx906_rot_quant(const void* x, void* out, void* scale,
     const int ng = D / G;
     hipStream_t st = (hipStream_t)stream;
     if (dtype == 0)
-        rot_quant_kernel<float><<<cdiv(rows, RPB), NTQ, 0, st>>>((const float*)x, (int8_t*)out,
-                                                             (float*)scale, rows, D, ng);
+        rot_quant_kernel<float, false><<<cdiv(rows, RPB), NTQ, 0, st>>>(
+            (const float*)x, (int8_t*)out, (float*)scale, nullptr, rows, rows, 1, D, ng);
     else
-        rot_quant_kernel<__half><<<cdiv(rows, RPB), NTQ, 0, st>>>((const __half*)x, (int8_t*)out,
-                                                              (float*)scale, rows, D, ng);
+        rot_quant_kernel<__half, false><<<cdiv(rows, RPB), NTQ, 0, st>>>(
+            (const __half*)x, (int8_t*)out, (float*)scale, nullptr, rows, rows, 1, D, ng);
+    hipError_t e = hipGetLastError();
+    return e == hipSuccess ? 0 : (int)e;
+}
+
+extern "C" int gfx906_check_finite(
+    const void* q, const void* k, const void* v, void* flag,
+    int64_t n, void* stream) {
+    if (n <= 0 || flag == nullptr) return -3;
+    int blocks = (int)((n + NTQ - 1) / NTQ);
+    blocks = blocks > 4096 ? 4096 : blocks;
+    hipStream_t st = (hipStream_t)stream;
+    check_finite_kernel<<<blocks, NTQ, 0, st>>>(
+        (const __half*)q, (const __half*)k, (const __half*)v, n, (int*)flag);
+    hipError_t e = hipGetLastError();
+    return e == hipSuccess ? 0 : (int)e;
+}
+
+extern "C" int gfx906_center_rot_quant(
+    const void* x, void* out, void* scale, const void* mean,
+    int rows, int S, int H, int D, int dtype, void* stream) {
+    if (rows <= 0 || S <= 0 || H <= 0 || rows % (S * H)
+            || D % G || D > 4 * G || mean == nullptr) return -3;
+    const int ng = D / G;
+    hipStream_t st = (hipStream_t)stream;
+    if (dtype == 0)
+        rot_quant_kernel<float, true><<<cdiv(rows, RPB), NTQ, 0, st>>>(
+            (const float*)x, (int8_t*)out, (float*)scale, (const float*)mean,
+            rows, S, H, D, ng);
+    else
+        rot_quant_kernel<__half, true><<<cdiv(rows, RPB), NTQ, 0, st>>>(
+            (const __half*)x, (int8_t*)out, (float*)scale, (const float*)mean,
+            rows, S, H, D, ng);
+    hipError_t e = hipGetLastError();
+    return e == hipSuccess ? 0 : (int)e;
+}
+
+extern "C" int gfx906_quant_pack_v(
+    const void* v, void* out, void* scale,
+    int B, int SK, int H, int D, int dtype, void* stream) {
+    if (B <= 0 || SK <= 0 || H <= 0 || (D != G && D != 2 * G)) return -3;
+    const int skp = (SK + BK - 1) / BK * BK;
+    hipStream_t st = (hipStream_t)stream;
+    if (dtype == 0)
+        quant_pack_v_kernel<float><<<B * H, NTQ, 0, st>>>(
+            (const float*)v, (int32_t*)out, (float*)scale, SK, H, D, skp);
+    else
+        quant_pack_v_kernel<__half><<<B * H, NTQ, 0, st>>>(
+            (const __half*)v, (int32_t*)out, (float*)scale, SK, H, D, skp);
     hipError_t e = hipGetLastError();
     return e == hipSuccess ? 0 : (int)e;
 }

@@ -51,6 +51,15 @@ def _load():
                                         ctypes.c_void_p, ctypes.c_longlong, ctypes.c_longlong,
                                         ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        q.gfx906_check_finite.restype = ctypes.c_int
+        q.gfx906_check_finite.argtypes = (
+            [ctypes.c_void_p] * 4 + [ctypes.c_longlong, ctypes.c_void_p])
+        q.gfx906_center_rot_quant.restype = ctypes.c_int
+        q.gfx906_center_rot_quant.argtypes = (
+            [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5 + [ctypes.c_void_p])
+        q.gfx906_quant_pack_v.restype = ctypes.c_int
+        q.gfx906_quant_pack_v.argtypes = (
+            [ctypes.c_void_p] * 3 + [ctypes.c_int] * 5 + [ctypes.c_void_p])
         _LIBQ = q
     return lib
 
@@ -185,6 +194,58 @@ def rotate_quant(x, out=None, scale=None):
         raise RuntimeError(f"gfx906 rotate+quantize launch failed ({rc})")
     return out.view(*x.shape), scale
 
+
+def center_rotate_quant(x, mean):
+    """[B,S,H,D] + fp32 [B,H,D] -> H64 int8 rows and fp32 row scales."""
+    if not rotation_ready():
+        raise RuntimeError("gfx906 rotate/quantize helpers are not built")
+    if x.ndim != 4 or mean.shape != (x.shape[0], x.shape[2], x.shape[3]):
+        raise ValueError("x must be [B,S,H,D] and mean must be [B,H,D]")
+    b, sk, h, d = x.shape
+    xc = x.reshape(-1, d)
+    xc = xc if xc.is_contiguous() else xc.contiguous()
+    if xc.dtype == torch.bfloat16:
+        xc = xc.to(torch.float16)
+    if xc.dtype not in (torch.float16, torch.float32):
+        raise ValueError("centered quantization supports fp16, bf16 and fp32")
+    mean = mean.to(device=x.device, dtype=torch.float32).contiguous()
+    code = 0 if xc.dtype == torch.float32 else 1
+    out = torch.empty((b * sk * h, d), dtype=torch.int8, device=x.device)
+    scale = torch.empty(b * sk * h, dtype=torch.float32, device=x.device)
+    rc = _LIBQ.gfx906_center_rot_quant(
+        xc.data_ptr(), out.data_ptr(), scale.data_ptr(), mean.data_ptr(),
+        b * sk * h, sk, h, d, code,
+        ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    if rc != 0:
+        raise RuntimeError(f"gfx906 centered rotate/quantize launch failed ({rc})")
+    return out.view(*x.shape), scale
+
+
+def quantize_v_packed(v):
+    """[B,SK,H,D] -> packed int8 quads [B,H,SKP/4,D] and [B,H,D] scales."""
+    if not rotation_ready():
+        raise RuntimeError("gfx906 rotate/quantize helpers are not built")
+    b, sk, h, d = v.shape
+    if d not in (64, 128):
+        raise ValueError("packed V quantization supports head dims 64 and 128")
+    vc = v.reshape(-1, d)
+    vc = vc if vc.is_contiguous() else vc.contiguous()
+    if vc.dtype == torch.bfloat16:
+        vc = vc.to(torch.float16)
+    if vc.dtype not in (torch.float16, torch.float32):
+        raise ValueError("packed V quantization supports fp16, bf16 and fp32")
+    skp = ((sk + 63) // 64) * 64
+    packed = torch.empty((b, h, skp // 4, d), dtype=torch.int32, device=v.device)
+    scale = torch.empty((b, h, d), dtype=torch.float32, device=v.device)
+    code = 0 if vc.dtype == torch.float32 else 1
+    rc = _LIBQ.gfx906_quant_pack_v(
+        vc.data_ptr(), packed.data_ptr(), scale.data_ptr(), b, sk, h, d, code,
+        ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    if rc != 0:
+        raise RuntimeError(f"gfx906 V quantize/pack launch failed ({rc})")
+    return packed, scale
+
+
 def supported(q, k, v):
     """fp16/bf16/fp32 contiguous [B, S, H, D] with D in (64, 128) and GQA heads."""
     if _load() is None or q.dim() != 4:
@@ -214,11 +275,27 @@ def attention(q, k, v, softmax_scale=None, rotate=0, out_dtype=None):
 
 def attention_fwd_sparse(q8, qs, k8, ks, vq, vs, idx, counts, valid,
                          sq, sk, skp, h, d, nqb, sidx, softmax_scale=None):
-    """Quantized inputs + Veda kept blocks -> fp16 [B, SQ, H, D]."""
+    """Quantized inputs + Veda kept blocks -> fp16 [B, SQ, H, D].
+
+    idx/counts are [B, H, NQB, SIDX] and [B, H, NQB] int32 tensors. valid is a
+    contiguous int32 [ceil(SK/64)] tensor of prefix-valid key counts.
+    """
     if _load() is None:
         raise RuntimeError("gfx906 INT8 attention kernel is not available")
-    out = torch.empty((q8.shape[0], sq, h, d), dtype=torch.float16,
-                      device=q8.device)
+    b = q8.shape[0]
+    if idx.shape != (b, h, nqb, sidx) or counts.shape != (b, h, nqb):
+        raise ValueError(
+            "sparse idx/counts must have shapes "
+            f"[{b}, {h}, {nqb}, {sidx}] and [{b}, {h}, {nqb}], got "
+            f"{tuple(idx.shape)} and {tuple(counts.shape)}")
+    if valid.ndim != 1 or valid.numel() < (sk + 63) // 64:
+        raise ValueError("valid must contain one prefix count per 64-key block")
+    for name, tensor in (("idx", idx), ("counts", counts), ("valid", valid)):
+        if tensor.dtype != torch.int32 or tensor.device != q8.device:
+            raise ValueError(f"{name} must be int32 on {q8.device}")
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    out = torch.empty((b, sq, h, d), dtype=torch.float16, device=q8.device)
     scale = d ** -0.5 if softmax_scale is None or softmax_scale <= 0 else softmax_scale
     rc = _LIB.gfx906_attn_i8_sparse_fwd(
         q8.data_ptr(), qs.data_ptr(), k8.data_ptr(), ks.data_ptr(),
@@ -232,21 +309,29 @@ def attention_fwd_sparse(q8, qs, k8, ks, vq, vs, idx, counts, valid,
     return out
 
 
-def attention_sparse(q, k, v, idx, counts, valid, *, rotate=128,
+def attention_sparse(q, k, v, idx, counts, valid, *, rotate=64,
                      softmax_scale=None):
     """fp16 [B,S,H,D] + Veda kept blocks -> fp16 [B,S,H,D], int8 QK/PV.
 
     K is centred per (batch, head) before quantizing: softmax is invariant to a
     shared key offset, and leaving it in eats the int8 range (the same fix the
-    dense path uses). idx/counts/valid follow hip_gfx906.attend's convention:
-    [H, NQB, SIDX] 64-key block ids, [H, NQB] counts, and a prefix-valid count
-    per 64-key block.
+    dense path uses). idx/counts are [B,H,NQB,SIDX] 64-key block ids and
+    [B,H,NQB] counts; valid holds each block's prefix-valid key count.
     """
+    if q.ndim != 4 or k.shape != q.shape or v.shape != q.shape:
+        raise ValueError("q, k and v must have the same [B,S,H,D] shape")
     b, sk, h, d = q.shape
-    k = k - k.float().mean(dim=1, keepdim=True).to(k.dtype)
-    q8, qs = quantize_qk(q, rotate)
-    k8, ks = quantize_qk(k, rotate)
-    vq, vs = quantize_v(v)
+    if sk % 128:
+        raise ValueError("sparse self-attention requires S to be a multiple of 128")
+    if rotate == 64:
+        mean = k.float().mean(dim=1)
+        q8, qs = rotate_quant(q)
+        k8, ks = center_rotate_quant(k, mean)
+    else:
+        k = k - k.float().mean(dim=1, keepdim=True).to(k.dtype)
+        q8, qs = quantize_qk(q, rotate)
+        k8, ks = quantize_qk(k, rotate)
+    vq, vs = quantize_v_packed(v)
     return attention_fwd_sparse(q8, qs, k8, ks, vq, vs, idx, counts, valid,
                                 sk, sk, vq.shape[2] * 4, h, d,
                                 counts.shape[-1], idx.shape[-1],
